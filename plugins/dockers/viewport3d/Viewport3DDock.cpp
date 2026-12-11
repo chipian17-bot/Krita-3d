@@ -1,0 +1,238 @@
+/*
+ *  SPDX-FileCopyrightText: 2026 Krita 3D painting fork contributors
+ *
+ *  SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#include "Viewport3DDock.h"
+
+#include <QApplication>
+#include <QComboBox>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QLabel>
+#include <QMessageBox>
+#include <QSplitter>
+#include <QToolButton>
+#include <QTreeWidget>
+#include <QVBoxLayout>
+
+#include <klocalizedstring.h>
+#include <kis_icon_utils.h>
+#include <kis_image.h>
+
+#include "ModelLoader.h"
+#include "Viewport3DWidget.h"
+
+Viewport3DDock::Viewport3DDock()
+    : QDockWidget(i18n("3D Viewport"))
+{
+    QWidget *page = new QWidget(this);
+    QVBoxLayout *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(2, 2, 2, 2);
+    layout->setSpacing(2);
+
+    // toolbar
+    QHBoxLayout *bar = new QHBoxLayout;
+    bar->setSpacing(2);
+
+    QToolButton *openButton = new QToolButton(page);
+    openButton->setIcon(KisIconUtils::loadIcon("document-open"));
+    openButton->setToolTip(i18n("Import a 3D model (OBJ, FBX, glTF, ...)"));
+    openButton->setAutoRaise(true);
+    connect(openButton, SIGNAL(clicked()), SLOT(slotOpenModel()));
+    bar->addWidget(openButton);
+
+    m_viewModeCombo = new QComboBox(page);
+    m_viewModeCombo->addItem(i18n("Lit"), int(Viewport3DWidget::Lit));
+    m_viewModeCombo->addItem(i18n("Flat"), int(Viewport3DWidget::Flat));
+    m_viewModeCombo->addItem(i18n("Wireframe"), int(Viewport3DWidget::Wireframe));
+    m_viewModeCombo->addItem(i18n("Unlit"), int(Viewport3DWidget::Unlit));
+    m_viewModeCombo->setToolTip(i18n("View mode"));
+    connect(m_viewModeCombo, SIGNAL(currentIndexChanged(int)), SLOT(slotViewModeChanged(int)));
+    bar->addWidget(m_viewModeCombo);
+
+    QToolButton *frameButton = new QToolButton(page);
+    frameButton->setIcon(KisIconUtils::loadIcon("zoom-fit"));
+    frameButton->setToolTip(i18n("Frame model (F)"));
+    frameButton->setAutoRaise(true);
+    bar->addWidget(frameButton);
+
+    m_statusLabel = new QLabel(page);
+    m_statusLabel->setTextFormat(Qt::PlainText);
+    m_statusLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    bar->addWidget(m_statusLabel, 1);
+    layout->addLayout(bar);
+
+    // viewport + mesh list
+    QSplitter *splitter = new QSplitter(Qt::Vertical, page);
+
+    m_viewport = new Viewport3DWidget(splitter);
+    m_viewport->setToolTip(i18n("Middle drag or Alt+drag: orbit. Right drag or Shift+middle drag: pan. "
+                                "Wheel: zoom. Click: select mesh. F: frame model."));
+    connect(frameButton, SIGNAL(clicked()), m_viewport, SLOT(frameAll()));
+    connect(m_viewport, SIGNAL(selectedMeshChanged(int)), SLOT(slotViewportSelectionChanged(int)));
+    splitter->addWidget(m_viewport);
+
+    QWidget *listPage = new QWidget(splitter);
+    QVBoxLayout *listLayout = new QVBoxLayout(listPage);
+    listLayout->setContentsMargins(0, 0, 0, 0);
+    listLayout->setSpacing(2);
+
+    m_meshList = new QTreeWidget(listPage);
+    m_meshList->setHeaderLabels({i18n("Meshes")});
+    m_meshList->setRootIsDecorated(false);
+    m_meshList->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_meshList->setToolTip(i18n("Check to show, uncheck to hide. Click to select."));
+    connect(m_meshList, SIGNAL(itemChanged(QTreeWidgetItem*,int)), SLOT(slotMeshItemChanged(QTreeWidgetItem*,int)));
+    connect(m_meshList, SIGNAL(itemSelectionChanged()), SLOT(slotListSelectionChanged()));
+    listLayout->addWidget(m_meshList);
+
+    QHBoxLayout *listBar = new QHBoxLayout;
+    QToolButton *showAll = new QToolButton(listPage);
+    showAll->setText(i18n("Show all"));
+    connect(showAll, SIGNAL(clicked()), SLOT(slotShowAll()));
+    QToolButton *isolate = new QToolButton(listPage);
+    isolate->setText(i18n("Isolate selected"));
+    connect(isolate, SIGNAL(clicked()), SLOT(slotIsolateSelected()));
+    listBar->addWidget(showAll);
+    listBar->addWidget(isolate);
+    listBar->addStretch(1);
+    listLayout->addLayout(listBar);
+
+    splitter->addWidget(listPage);
+    splitter->setStretchFactor(0, 4);
+    splitter->setStretchFactor(1, 1);
+    layout->addWidget(splitter, 1);
+
+    setWidget(page);
+    m_statusLabel->setText(i18n("No model loaded"));
+}
+
+Viewport3DDock::~Viewport3DDock()
+{
+}
+
+void Viewport3DDock::setCanvas(KoCanvasBase *canvas)
+{
+    if (m_canvas == canvas) return;
+
+    if (m_canvas) {
+        m_canvas->disconnectCanvasObserver(this);
+    }
+    m_canvas = dynamic_cast<KisCanvas2*>(canvas);
+    m_viewport->setImage(m_canvas ? m_canvas->image() : KisImageWSP());
+}
+
+void Viewport3DDock::unsetCanvas()
+{
+    m_canvas = nullptr;
+    m_viewport->setImage(KisImageWSP());
+}
+
+void Viewport3DDock::slotOpenModel()
+{
+    const QString path = QFileDialog::getOpenFileName(this, i18n("Import 3D Model"), QString(),
+                                                      ModelLoader::fileDialogFilter());
+    if (path.isEmpty()) return;
+
+    Viewport3DModel model;
+    QString error;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const bool ok = ModelLoader::load(path, model, &error);
+    QApplication::restoreOverrideCursor();
+
+    if (!ok) {
+        QMessageBox::warning(this, i18n("Import 3D Model"),
+                             i18n("Could not load %1:\n%2", QFileInfo(path).fileName(), error));
+        return;
+    }
+
+    m_viewport->setModel(model);
+    rebuildMeshList();
+
+    int triangles = 0;
+    bool missingUVs = false;
+    for (const Viewport3DMesh &mesh : std::as_const(model.meshes)) {
+        triangles += mesh.vertexCount / 3;
+        missingUVs |= !mesh.hasUVs;
+    }
+    QString status = i18n("%1: %2 meshes, %3 triangles", QFileInfo(path).fileName(),
+                          model.meshes.size(), triangles);
+    if (missingUVs) {
+        status += i18n(" (some meshes have no UVs)");
+    }
+    m_statusLabel->setText(status);
+    m_statusLabel->setToolTip(status);
+}
+
+void Viewport3DDock::slotViewModeChanged(int index)
+{
+    m_viewport->setViewMode(Viewport3DWidget::ViewMode(m_viewModeCombo->itemData(index).toInt()));
+}
+
+void Viewport3DDock::rebuildMeshList()
+{
+    m_updatingList = true;
+    m_meshList->clear();
+    const Viewport3DModel &model = m_viewport->model();
+    for (int i = 0; i < model.meshes.size(); ++i) {
+        const Viewport3DMesh &mesh = model.meshes[i];
+        QTreeWidgetItem *item = new QTreeWidgetItem(m_meshList);
+        item->setText(0, mesh.hasUVs ? mesh.name : i18n("%1 (no UVs)", mesh.name));
+        item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
+        item->setCheckState(0, m_viewport->isMeshVisible(i) ? Qt::Checked : Qt::Unchecked);
+        item->setData(0, Qt::UserRole, i);
+    }
+    m_updatingList = false;
+}
+
+void Viewport3DDock::slotMeshItemChanged(QTreeWidgetItem *item, int column)
+{
+    if (m_updatingList || column != 0) return;
+    m_viewport->setMeshVisible(item->data(0, Qt::UserRole).toInt(), item->checkState(0) == Qt::Checked);
+}
+
+void Viewport3DDock::slotListSelectionChanged()
+{
+    if (m_updatingList) return;
+    const QList<QTreeWidgetItem*> items = m_meshList->selectedItems();
+    m_viewport->setSelectedMesh(items.isEmpty() ? -1 : items.first()->data(0, Qt::UserRole).toInt());
+}
+
+void Viewport3DDock::slotViewportSelectionChanged(int index)
+{
+    m_updatingList = true;
+    m_meshList->clearSelection();
+    if (index >= 0 && index < m_meshList->topLevelItemCount()) {
+        QTreeWidgetItem *item = m_meshList->topLevelItem(index);
+        item->setSelected(true);
+        m_meshList->scrollToItem(item);
+    }
+    m_updatingList = false;
+}
+
+void Viewport3DDock::slotShowAll()
+{
+    m_updatingList = true;
+    for (int i = 0; i < m_meshList->topLevelItemCount(); ++i) {
+        m_meshList->topLevelItem(i)->setCheckState(0, Qt::Checked);
+        m_viewport->setMeshVisible(i, true);
+    }
+    m_updatingList = false;
+}
+
+void Viewport3DDock::slotIsolateSelected()
+{
+    const int selected = m_viewport->selectedMesh();
+    if (selected < 0) return;
+    m_updatingList = true;
+    for (int i = 0; i < m_meshList->topLevelItemCount(); ++i) {
+        const bool visible = (i == selected);
+        m_meshList->topLevelItem(i)->setCheckState(0, visible ? Qt::Checked : Qt::Unchecked);
+        m_viewport->setMeshVisible(i, visible);
+    }
+    m_updatingList = false;
+}

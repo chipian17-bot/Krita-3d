@@ -1,0 +1,9 @@
+{
+    "Id": "3D Viewport Docker",
+    "Type": "Service",
+    "X-KDE-Library": "kritaviewport3d",
+    "X-KDE-ServiceTypes": [
+        "Krita/Dock"
+    ],
+    "X-Krita-Version": "28"
+}
