@@ -74,6 +74,23 @@ public:
     /// Image pixel position of a pick result, if the mesh has UVs and an image is set.
     bool imagePosition(const PickResult &pick, QPointF *imagePos) const;
 
+    // --- projection painting -------------------------------------------
+    // The brush paints into a screen-sized buffer. While the stroke runs the
+    // buffer is shown on the model directly; at the end it is projected
+    // through the mesh into texture space.
+
+    /// Size in device pixels of the screen buffer strokes are painted into.
+    QSize strokeBufferSize() const;
+    /// Freezes the camera, captures scene depth and allocates the stroke buffer.
+    bool beginProjectionStroke();
+    /// Uploads part of the stroke buffer. @p image is straight-alpha RGBA, covering @p rect.
+    void updateProjectionStroke(const QImage &image, const QRect &rect);
+    /// Projects the stroke buffer into a texture of @p textureSize (image orientation,
+    /// straight alpha, padded across UV seams). @p bbox receives the touched area.
+    QImage bakeProjectionStroke(const QSize &textureSize, QRect *bbox);
+    void endProjectionStroke();
+    bool isProjectionStrokeActive() const { return m_projActive; }
+
     /// Painting on the model: left drag paints when a controller is set and painting is enabled.
     void setStrokeController(Viewport3DStrokeController *controller);
     bool isPaintingEnabled() const { return m_paintingEnabled; }
@@ -139,6 +156,7 @@ private:
     QScopedPointer<QOpenGLShaderProgram> m_mainProgram;
     QScopedPointer<QOpenGLShaderProgram> m_depthProgram;
     QScopedPointer<QOpenGLShaderProgram> m_pickProgram;
+    QScopedPointer<QOpenGLShaderProgram> m_bakeProgram;
     bool m_glReady {false};
 
     // shadow map
@@ -177,6 +195,17 @@ private:
     bool m_strokeOnSurface {false};
     QPointF m_lastStrokeImagePos;
     bool m_tabletDown {false};
+
+    // projection stroke
+    bool m_projActive {false};
+    GLuint m_strokeTex {0};
+    GLuint m_strokeDepthTex {0};
+    GLuint m_strokeDepthFbo {0};
+    QSize m_strokeSize;
+    QMatrix4x4 m_strokeViewProj;
+    QVector3D m_strokeEye;
+    float m_strokeNear {0.1f};
+    float m_strokeFar {100.0f};
 };
 
 #endif

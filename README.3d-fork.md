@@ -22,6 +22,17 @@ undo work as usual.
 | Ctrl+click | select the mesh under the cursor |
 | F | frame the model |
 
+Paint modes:
+
+- **Projection** (default): the brush paints in screen space, like on the 2D
+  canvas, and the stroke is projected onto the model when you lift the pen.
+  Brushes keep their shape on the surface and strokes cross UV seams. Brush
+  size is in screen pixels, so a bigger 3D Viewport gives finer detail. The
+  camera is frozen while a stroke is in progress. The whole stroke is one
+  undo step and uses the preset's blending mode, the selection and alpha lock.
+- **UV space**: dabs are placed directly in the texture. Faster feedback on
+  the 2D canvas, but dabs stretch with the UV layout and stop at seams.
+
 View modes: **Lit** (one light with shadows), **Flat**, **Wireframe**,
 **Unlit** (texture only). The mesh list shows and hides meshes; *Isolate
 selected* hides all others. The **UV** button toggles the UV layout overlay
@@ -29,9 +40,9 @@ on the 2D canvas (the selected mesh is drawn in orange).
 
 ## Known limits
 
-- Dabs are placed in texture space, so brushes stretch where the UV layout is
-  distorted and strokes restart when they cross a UV seam. Projection
-  painting is the next milestone.
+- In projection mode the 2D canvas updates when the stroke ends, not during it.
+- Projection goes through 8-bit sRGB, so 16-bit and float documents lose
+  some precision in painted areas.
 - The model is not saved with the document yet.
 
 ## Building

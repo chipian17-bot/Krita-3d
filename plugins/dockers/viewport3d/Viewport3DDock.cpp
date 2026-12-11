@@ -66,6 +66,16 @@ Viewport3DDock::Viewport3DDock()
     connect(paintButton, SIGNAL(toggled(bool)), SLOT(slotPaintToggled(bool)));
     bar->addWidget(paintButton);
 
+    QComboBox *paintModeCombo = new QComboBox(page);
+    paintModeCombo->addItem(i18n("Projection"), int(Viewport3DStrokeController::Projection));
+    paintModeCombo->addItem(i18n("UV space"), int(Viewport3DStrokeController::UVSpace));
+    paintModeCombo->setToolTip(i18n("Projection: brushes keep their on-screen shape and cross UV seams. "
+                                     "UV space: dabs are placed directly in the texture."));
+    connect(paintModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, paintModeCombo](int index) {
+        m_strokeController->setMode(Viewport3DStrokeController::Mode(paintModeCombo->itemData(index).toInt()));
+    });
+    bar->addWidget(paintModeCombo);
+
     QToolButton *uvButton = new QToolButton(page);
     uvButton->setText(i18nc("short for UV layout overlay", "UV"));
     uvButton->setToolTip(i18n("Show the UV layout on the 2D canvas"));
@@ -94,6 +104,7 @@ Viewport3DDock::Viewport3DDock()
     m_viewport->setToolTip(i18n("Left drag: paint. Middle drag or Alt+drag: orbit. Right drag or Shift+middle drag: pan. "
                                 "Wheel: zoom. Ctrl+click: select mesh. F: frame model."));
     m_viewport->setStrokeController(m_strokeController.data());
+    m_strokeController->setViewport(m_viewport);
     m_viewport->setPaintingEnabled(true);
     connect(frameButton, SIGNAL(clicked()), m_viewport, SLOT(frameAll()));
     connect(m_viewport, SIGNAL(selectedMeshChanged(int)), SLOT(slotViewportSelectionChanged(int)));

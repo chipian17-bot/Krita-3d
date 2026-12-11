@@ -8,6 +8,7 @@
 
 #include <QImage>
 #include <QTabletEvent>
+#include <QVector2D>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QOpenGLBuffer>
@@ -81,6 +82,9 @@ uniform bool uSelected;
 uniform vec3 uLightDir;     // direction towards the light
 uniform vec3 uEye;
 uniform float uShadowTexel;
+uniform bool uStrokeActive;
+uniform sampler2D uStrokeTex;   // premultiplied, screen space, row 0 = top
+uniform vec2 uViewportSize;
 
 DECLARE_FRAG_OUTPUT
 
@@ -116,7 +120,16 @@ vec3 albedo()
     }
     // Krita image rows go top to bottom, UV v goes bottom to top.
     vec4 t = texture(uTexture, vec2(vUV.x, 1.0 - vUV.y));
-    return mix(base, t.rgb, t.a);
+    vec3 color = mix(base, t.rgb, t.a);
+    if (uStrokeActive) {
+        // live preview of the stroke being painted, seen through the camera
+        vec2 s = gl_FragCoord.xy / uViewportSize;
+        vec4 p = texture(uStrokeTex, vec2(s.x, 1.0 - s.y));
+        vec3 v = normalize(uEye - vPos);
+        float facing = smoothstep(0.05, 0.3, abs(dot(normalize(vNormal), v)));
+        color = color * (1.0 - p.a * facing) + p.rgb * facing;
+    }
+    return color;
 }
 
 vec3 shade(vec3 n, vec3 color, float shadow)
@@ -219,6 +232,67 @@ void main()
     }
 }
 )";
+// Projection bake: rasterizes the mesh in UV space and looks up the screen
+// space stroke buffer through the camera that was active during the stroke.
+const char *bakeVertexSrc = R"(
+in vec3 aPos;
+in vec3 aNormal;
+in vec2 aUV;
+uniform mat4 uViewProj;
+out vec4 vClip;
+out vec3 vPos;
+out vec3 vNormal;
+void main()
+{
+    vClip = uViewProj * vec4(aPos, 1.0);
+    vPos = aPos;
+    vNormal = aNormal;
+    gl_Position = vec4(aUV * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+
+const char *bakeFragmentSrc = R"(
+in vec4 vClip;
+in vec3 vPos;
+in vec3 vNormal;
+uniform int uPass;              // 0 stroke, 1 coverage
+uniform sampler2D uStrokeTex;   // premultiplied, row 0 = top
+uniform sampler2D uDepthTex;    // scene depth seen by the camera
+uniform vec3 uEye;
+uniform float uNear;
+uniform float uFar;
+DECLARE_FRAG_OUTPUT
+
+float linearDepth(float d)
+{
+    float z = d * 2.0 - 1.0;
+    return 2.0 * uNear * uFar / (uFar + uNear - z * (uFar - uNear));
+}
+
+void main()
+{
+    if (uPass == 1) {
+        FRAG_COLOR = vec4(1.0);
+        return;
+    }
+    if (vClip.w <= 0.0) discard;
+    vec3 ndc = vClip.xyz / vClip.w;
+    if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0) discard;
+    vec2 s = ndc.xy * 0.5 + 0.5;
+
+    float sceneDepth = linearDepth(texture(uDepthTex, s).r);
+    float fragDepth = linearDepth(ndc.z * 0.5 + 0.5);
+    if (fragDepth > sceneDepth * 1.01 + 0.002 * (uFar - uNear) / 100.0) discard; // hidden
+
+    vec3 v = normalize(uEye - vPos);
+    float facing = smoothstep(0.05, 0.3, abs(dot(normalize(vNormal), v)));
+
+    vec4 p = texture(uStrokeTex, vec2(s.x, 1.0 - s.y));
+    float a = p.a * facing;
+    vec3 rgb = p.a > 0.0 ? p.rgb / p.a : vec3(0.0);
+    FRAG_COLOR = vec4(rgb, a);
+}
+)";
 } // namespace
 
 struct Viewport3DWidget::GpuMesh
@@ -253,6 +327,7 @@ Viewport3DWidget::~Viewport3DWidget()
         m_mainProgram.reset();
         m_depthProgram.reset();
         m_pickProgram.reset();
+        m_bakeProgram.reset();
         doneCurrent();
     }
 }
@@ -445,6 +520,7 @@ bool Viewport3DWidget::buildPrograms()
     bool ok = build(m_mainProgram, mainVertexSrc, mainFragmentSrc);
     ok = build(m_depthProgram, depthVertexSrc, depthFragmentSrc) && ok;
     ok = build(m_pickProgram, pickVertexSrc, pickFragmentSrc) && ok;
+    ok = build(m_bakeProgram, bakeVertexSrc, bakeFragmentSrc) && ok;
     return ok;
 }
 
@@ -669,11 +745,16 @@ void Viewport3DWidget::paintGL()
     m_mainProgram->setUniformValue("uHasTexture", m_texture != 0);
     m_mainProgram->setUniformValue("uTexture", 0);
     m_mainProgram->setUniformValue("uShadowMap", 1);
+    m_mainProgram->setUniformValue("uStrokeTex", 2);
+    m_mainProgram->setUniformValue("uStrokeActive", m_projActive && m_strokeTex != 0);
+    m_mainProgram->setUniformValue("uViewportSize", QVector2D(vw, vh));
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_texture);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, m_viewMode == Lit ? m_shadowTex : 0);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, m_projActive ? m_strokeTex : 0);
     glActiveTexture(GL_TEXTURE0);
 
     for (int i = 0; i < m_gpuMeshes.size(); ++i) {
@@ -684,6 +765,8 @@ void Viewport3DWidget::paintGL()
     }
     m_mainProgram->release();
 
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, 0);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, 0);
     glActiveTexture(GL_TEXTURE0);
@@ -767,6 +850,235 @@ bool Viewport3DWidget::imagePosition(const PickResult &pick, QPointF *imagePos) 
 }
 
 // ---------------------------------------------------------------------------
+// Projection painting
+// ---------------------------------------------------------------------------
+
+QSize Viewport3DWidget::strokeBufferSize() const
+{
+    const qreal dpr = devicePixelRatioF();
+    return QSize(qMax(1, int(width() * dpr)), qMax(1, int(height() * dpr)));
+}
+
+bool Viewport3DWidget::beginProjectionStroke()
+{
+    if (!m_glReady || m_model.isEmpty()) return false;
+    endProjectionStroke();
+
+    makeCurrent();
+    if (m_meshesDirty) uploadMeshes();
+
+    m_strokeSize = strokeBufferSize();
+    m_strokeViewProj = projectionMatrix() * viewMatrix();
+    m_strokeEye = eyePosition();
+    m_strokeNear = qMax(m_distance - m_sceneRadius * 2.0f, m_distance * 0.01f);
+    m_strokeFar = m_distance + m_sceneRadius * 4.0f;
+
+    // scene depth as seen by the camera, for occlusion during the bake
+    glGenTextures(1, &m_strokeDepthTex);
+    glBindTexture(GL_TEXTURE_2D, m_strokeDepthTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, m_strokeSize.width(), m_strokeSize.height(), 0,
+                 GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    glGenFramebuffers(1, &m_strokeDepthFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, m_strokeDepthFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, m_strokeDepthTex, 0);
+    const GLenum none = GL_NONE;
+    glDrawBuffers(1, &none);
+    glReadBuffer(GL_NONE);
+    glViewport(0, 0, m_strokeSize.width(), m_strokeSize.height());
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    m_depthProgram->bind();
+    m_depthProgram->setUniformValue("uLightMatrix", m_strokeViewProj);
+    for (int i = 0; i < m_gpuMeshes.size(); ++i) {
+        if (m_meshVisible[i]) drawMesh(i);
+    }
+    m_depthProgram->release();
+    glDisable(GL_DEPTH_TEST);
+    glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
+
+    // empty stroke buffer
+    glGenTextures(1, &m_strokeTex);
+    glBindTexture(GL_TEXTURE_2D, m_strokeTex);
+    QImage clear(m_strokeSize, QImage::Format_RGBA8888_Premultiplied);
+    clear.fill(Qt::transparent);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, m_strokeSize.width(), m_strokeSize.height(), 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, clear.constBits());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    doneCurrent();
+
+    m_projActive = true;
+    update();
+    return true;
+}
+
+void Viewport3DWidget::updateProjectionStroke(const QImage &image, const QRect &rect)
+{
+    if (!m_projActive || !m_strokeTex) return;
+    const QRect r = rect & QRect(QPoint(), m_strokeSize);
+    if (r.isEmpty()) return;
+
+    QImage img = image.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    if (r != rect) {
+        img = img.copy(r.translated(-rect.topLeft()));
+    }
+
+    makeCurrent();
+    glBindTexture(GL_TEXTURE_2D, m_strokeTex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, r.x(), r.y(), r.width(), r.height(), GL_RGBA, GL_UNSIGNED_BYTE, img.constBits());
+    glBindTexture(GL_TEXTURE_2D, 0);
+    doneCurrent();
+    update();
+}
+
+namespace
+{
+// Grows painted texels into texels no triangle covers, so that bilinear
+// filtering and mipmaps don't pull unpainted color in at UV seams.
+void padAcrossSeams(QImage &paint, const QImage &coverage, const QRect &area, int iterations)
+{
+    const int w = paint.width();
+    const int h = paint.height();
+    const QRect bounds = area.adjusted(-iterations, -iterations, iterations, iterations) & QRect(0, 0, w, h);
+
+    for (int it = 0; it < iterations; ++it) {
+        QImage src = paint.copy();
+        for (int y = bounds.top(); y <= bounds.bottom(); ++y) {
+            const uchar *cov = coverage.constScanLine(y);
+            uchar *dst = paint.scanLine(y);
+            for (int x = bounds.left(); x <= bounds.right(); ++x) {
+                if (cov[x * 4 + 3] || dst[x * 4 + 3]) continue; // covered or already painted
+                int best = -1;
+                int bestAlpha = 0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    const int yy = y + dy;
+                    if (yy < 0 || yy >= h) continue;
+                    const uchar *row = src.constScanLine(yy);
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int xx = x + dx;
+                        if (xx < 0 || xx >= w) continue;
+                        const int a = row[xx * 4 + 3];
+                        if (a > bestAlpha) {
+                            bestAlpha = a;
+                            best = yy * w + xx;
+                        }
+                    }
+                }
+                if (best >= 0) {
+                    const uchar *s = src.constScanLine(best / w) + (best % w) * 4;
+                    memcpy(dst + x * 4, s, 4);
+                }
+            }
+        }
+    }
+}
+} // namespace
+
+QImage Viewport3DWidget::bakeProjectionStroke(const QSize &textureSize, QRect *bbox)
+{
+    if (bbox) *bbox = QRect();
+    if (!m_projActive || textureSize.isEmpty()) return QImage();
+
+    makeCurrent();
+    GLint maxSize = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxSize);
+    if (textureSize.width() > maxSize || textureSize.height() > maxSize) {
+        warnKrita << "Viewport3D: texture too large to bake on this GPU:" << textureSize << "max" << maxSize;
+        doneCurrent();
+        return QImage();
+    }
+
+    QOpenGLFramebufferObject fbo(textureSize, QOpenGLFramebufferObject::NoAttachment, GL_TEXTURE_2D, GL_RGBA8);
+    fbo.bind();
+    glViewport(0, 0, textureSize.width(), textureSize.height());
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+
+    m_bakeProgram->bind();
+    m_bakeProgram->setUniformValue("uViewProj", m_strokeViewProj);
+    m_bakeProgram->setUniformValue("uEye", m_strokeEye);
+    m_bakeProgram->setUniformValue("uNear", m_strokeNear);
+    m_bakeProgram->setUniformValue("uFar", m_strokeFar);
+    m_bakeProgram->setUniformValue("uStrokeTex", 0);
+    m_bakeProgram->setUniformValue("uDepthTex", 1);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, m_strokeTex);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, m_strokeDepthTex);
+
+    QImage result[2];
+    for (int pass = 0; pass < 2; ++pass) {
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        m_bakeProgram->setUniformValue("uPass", pass);
+        for (int i = 0; i < m_gpuMeshes.size(); ++i) {
+            if (!m_meshVisible[i] || !m_model.meshes[i].hasUVs) continue;
+            drawMesh(i);
+        }
+        result[pass] = QImage(textureSize, QImage::Format_RGBA8888);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glReadPixels(0, 0, textureSize.width(), textureSize.height(), GL_RGBA, GL_UNSIGNED_BYTE, result[pass].bits());
+    }
+
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    m_bakeProgram->release();
+    fbo.release();
+    doneCurrent();
+
+    // GL rows are bottom-up (v = 0 first), image rows are top-down
+    QImage paint = result[0].mirrored(false, true);
+    const QImage coverage = result[1].mirrored(false, true);
+
+    int x0 = textureSize.width(), y0 = textureSize.height(), x1 = -1, y1 = -1;
+    for (int y = 0; y < paint.height(); ++y) {
+        const uchar *row = paint.constScanLine(y);
+        for (int x = 0; x < paint.width(); ++x) {
+            if (row[x * 4 + 3]) {
+                x0 = qMin(x0, x); x1 = qMax(x1, x);
+                y0 = qMin(y0, y); y1 = qMax(y1, y);
+            }
+        }
+    }
+    if (x1 < 0) return QImage();
+
+    const int padding = 4;
+    QRect touched(QPoint(x0, y0), QPoint(x1, y1));
+    padAcrossSeams(paint, coverage, touched, padding);
+    touched = touched.adjusted(-padding, -padding, padding, padding) & paint.rect();
+    if (bbox) *bbox = touched;
+    return paint;
+}
+
+void Viewport3DWidget::endProjectionStroke()
+{
+    if (!m_projActive && !m_strokeTex) return;
+    if (m_glReady) {
+        makeCurrent();
+        if (m_strokeTex) glDeleteTextures(1, &m_strokeTex);
+        if (m_strokeDepthTex) glDeleteTextures(1, &m_strokeDepthTex);
+        if (m_strokeDepthFbo) glDeleteFramebuffers(1, &m_strokeDepthFbo);
+        doneCurrent();
+    }
+    m_strokeTex = m_strokeDepthTex = m_strokeDepthFbo = 0;
+    m_projActive = false;
+    update();
+}
+
+// ---------------------------------------------------------------------------
 // Painting
 // ---------------------------------------------------------------------------
 
@@ -794,7 +1106,15 @@ KoPointerEvent *makePointerEvent(QEvent *event, const QPointF &imagePos)
 
 bool Viewport3DWidget::paintPress(const QPointF &pos, QEvent *event)
 {
-    if (!m_strokeController || !m_paintingEnabled) return false;
+    if (!m_strokeController || !m_paintingEnabled || m_model.isEmpty()) return false;
+
+    if (m_strokeController->mode() == Viewport3DStrokeController::Projection) {
+        const QPointF screen = pos * devicePixelRatioF();
+        QScopedPointer<KoPointerEvent> ev(makePointerEvent(event, screen));
+        m_strokeOnSurface = m_strokeController->beginProjection(ev.data(), screen);
+        return m_strokeOnSurface;
+    }
+
     QPointF imagePos;
     m_strokeOnSurface = false;
     if (imagePosition(pick(pos), &imagePos)) {
@@ -810,6 +1130,14 @@ bool Viewport3DWidget::paintPress(const QPointF &pos, QEvent *event)
 
 void Viewport3DWidget::paintMove(const QPointF &pos, QEvent *event)
 {
+    if (m_strokeController->mode() == Viewport3DStrokeController::Projection) {
+        if (!m_strokeOnSurface) return;
+        const QPointF screen = pos * devicePixelRatioF();
+        QScopedPointer<KoPointerEvent> ev(makePointerEvent(event, screen));
+        m_strokeController->move(ev.data(), screen);
+        return;
+    }
+
     QPointF imagePos;
     if (!imagePosition(pick(pos), &imagePos)) {
         // left the model: lift the brush
@@ -953,6 +1281,10 @@ void Viewport3DWidget::tabletEvent(QTabletEvent *event)
 
 void Viewport3DWidget::wheelEvent(QWheelEvent *event)
 {
+    if (m_projActive) { // the camera is frozen while a stroke is projected
+        event->accept();
+        return;
+    }
     const float steps = event->angleDelta().y() / 120.0f;
     m_distance = qBound(m_sceneRadius * 0.05f, m_distance * float(qPow(0.85f, steps)), m_sceneRadius * 50.0f);
     viewChanged();

@@ -17,6 +17,10 @@
 #include <brushengine/kis_paintop_settings.h>
 #include "kis_smoothing_options.h"
 #include "kundo2magicstring.h"
+#include "kis_shared_ptr.h"
+
+class KisResourcesSnapshot;
+typedef KisSharedPtr<KisResourcesSnapshot> KisResourcesSnapshotSP;
 
 
 class KoPointerEvent;
@@ -100,6 +104,14 @@ protected:
 
     virtual void createPainters(QVector<KisFreehandStrokeInfo*> &strokeInfos,
                                 const KisDistanceInformation &startDist);
+
+    /**
+     * Called once the resources snapshot of a new stroke is created and
+     * before any painting happens. Subclasses can override parts of it, for
+     * example the composite op, when the stroke is painted somewhere other
+     * than the final layer. The default does nothing.
+     */
+    virtual void adjustResourcesSnapshot(KisResourcesSnapshotSP resources);
 
     // lo-level methods for painting primitives
 

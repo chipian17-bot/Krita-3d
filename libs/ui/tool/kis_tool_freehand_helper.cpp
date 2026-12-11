@@ -320,6 +320,7 @@ void KisToolFreehandHelper::initPaintImpl(qreal startAngle,
     if(overrideNode) {
         m_d->resources->setCurrentNode(overrideNode);
     }
+    adjustResourcesSnapshot(m_d->resources);
 
     const bool airbrushing = m_d->resources->needsAirbrushing();
     const bool useSpacingUpdates = m_d->resources->needsSpacingUpdates();
@@ -1072,6 +1073,11 @@ void KisToolFreehandHelper::paintBezierCurve(int strokeInfoId,
                                new FreehandStrokeStrategy::Data(strokeInfoId,
                                                                 pi1, control1, control2, pi2));
 
+}
+
+void KisToolFreehandHelper::adjustResourcesSnapshot(KisResourcesSnapshotSP resources)
+{
+    Q_UNUSED(resources);
 }
 
 void KisToolFreehandHelper::createPainters(QVector<KisFreehandStrokeInfo*> &strokeInfos,
