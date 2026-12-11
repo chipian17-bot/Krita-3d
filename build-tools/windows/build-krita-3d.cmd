@@ -22,6 +22,15 @@ set "LLVM_MINGW_NAME=llvm-mingw-%LLVM_MINGW_VERSION%-ucrt-x86_64"
 set "NINJA_VERSION=1.12.1"
 set "ASSIMP_TAG=v5.4.3"
 if not defined JOBS set "JOBS=%NUMBER_OF_PROCESSORS%"
+rem Optional overrides (used by the GitHub Actions build):
+rem   BOOTSTRAP_PYTHON  python 3.13 executable to create the venv with (default: py -3.13)
+rem   BUILD_TYPE        CMake build type (default: RelWithDebInfo)
+rem   CCACHE_EXE        path to ccache.exe to speed up rebuilds
+set "PY=py -3.13"
+if defined BOOTSTRAP_PYTHON set "PY=%BOOTSTRAP_PYTHON%"
+if not defined BUILD_TYPE set "BUILD_TYPE=RelWithDebInfo"
+set "LAUNCHER_ARGS="
+if defined CCACHE_EXE set "LAUNCHER_ARGS=-DCMAKE_C_COMPILER_LAUNCHER=%CCACHE_EXE% -DCMAKE_CXX_COMPILER_LAUNCHER=%CCACHE_EXE%"
 
 rem --- folders --------------------------------------------------------------
 pushd "%~dp0..\.." || goto :fail
@@ -55,7 +64,7 @@ if "%CMAKE_VERSION:~0,2%"=="4." (
     echo ERROR: CMake %CMAKE_VERSION% is too new for Krita. Install CMake 3.31.x instead.
     goto :fail
 )
-py -3.13 -c "import sys" >nul 2>&1 || (echo ERROR: Python 3.13 was not found. Install it from https://www.python.org/downloads/ ^(Windows installer 64-bit^). & goto :fail)
+%PY% -c "import sys; assert sys.version_info[:2] == (3, 13)" >nul 2>&1 || (echo ERROR: Python 3.13 was not found. Install it from https://www.python.org/downloads/ ^(Windows installer 64-bit^). & goto :fail)
 
 rem --- 2. compiler and ninja (downloaded once) -------------------------------
 if not exist "%TOOLS%" mkdir "%TOOLS%"
@@ -83,7 +92,7 @@ if not exist "%ROOT%\krita-deps-management" (
 )
 if not exist "%ROOT%\PythonEnv\Scripts\activate.bat" (
     echo === Creating the Python environment
-    py -3.13 -m venv PythonEnv --upgrade-deps || goto :fail
+    %PY% -m venv PythonEnv --upgrade-deps || goto :fail
     call PythonEnv\Scripts\activate.bat
     python -m pip install -r krita-deps-management\requirements.txt || goto :fail
     python -m pip install -r krita-deps-management\ci-utilities\requirements-windows.txt || goto :fail
@@ -117,7 +126,7 @@ if not exist "%INSTALL%\lib\cmake\assimp-5.4\assimpConfig.cmake" (
         -DASSIMP_NO_EXPORT=ON ^
         -DASSIMP_WARNINGS_AS_ERRORS=OFF ^
         -DASSIMP_INSTALL_PDB=OFF ^
-        -DASSIMP_BUILD_ZLIB=ON || goto :fail
+        -DASSIMP_BUILD_ZLIB=ON %LAUNCHER_ARGS% || goto :fail
     ninja -C "%ROOT%\b_assimp" -j %JOBS% install || goto :fail
 )
 
@@ -125,9 +134,9 @@ rem --- 6. configure and build Krita ------------------------------------------
 if not exist "%BUILD%\build.ninja" (
     echo === Configuring Krita
     cmake -S "%SRC%" -B "%BUILD%" -G Ninja ^
-        -DCMAKE_BUILD_TYPE=RelWithDebInfo ^
+        -DCMAKE_BUILD_TYPE=%BUILD_TYPE% ^
         -DCMAKE_INSTALL_PREFIX="%INSTALL%" ^
-        -DCMAKE_PREFIX_PATH="%INSTALL%" ^
+        -DCMAKE_PREFIX_PATH="%INSTALL%" %LAUNCHER_ARGS% ^
         -DBUILD_TESTING=OFF ^
         -DKRITA_ENABLE_PCH=OFF ^
         -DHIDE_SAFE_ASSERTS=ON || goto :fail

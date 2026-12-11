@@ -45,6 +45,16 @@ on the 2D canvas (the selected mesh is drawn in orange).
   some precision in painted areas.
 - The model is not saved with the document yet.
 
+## Windows download (no compiling)
+
+GitHub Actions builds Windows on every push to `main`
+(`.github/workflows/windows-build.yml`). Open the repository's **Actions**
+tab, pick the latest "Windows build" run and download the zip under
+**Artifacts**. Unzip it to a short path such as `C:\Krita3D` and run
+`Krita 3D.cmd`. Pushing a tag like `v0.1.0` also publishes the zip as a
+Release. The first build can take most of the 6-hour job limit; if it times
+out, press "Re-run jobs": it continues from the saved caches.
+
 ## Building on Windows
 
 Krita builds on Windows with the LLVM-MinGW compiler and Krita's prebuilt

@@ -1,0 +1,194 @@
+# Builds the Krita 3D fork for Windows and publishes a ready-to-run zip.
+#
+# - Every push to main: zip is attached to the workflow run (Actions tab ->
+#   the run -> Artifacts), kept for 14 days.
+# - Pushing a tag like v0.1.0: the zip is also published as a GitHub Release.
+# - Can be started by hand from the Actions tab ("Run workflow").
+#
+# Uses the same route as build-tools/windows/build-krita-3d.cmd: LLVM-MinGW,
+# Krita's prebuilt dependencies and Ninja. Dependency downloads and compiler
+# output (ccache) are cached between runs, so only the first build is slow.
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore:
+      - '**.md'
+      - 'po/**'
+  workflow_dispatch:
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write   # needed to publish releases for tags
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    # GitHub-hosted jobs stop after 6 hours. The first build may need a
+    # second run: caches are saved either way, so the rerun is much faster.
+    timeout-minutes: 340
+    env:
+      BUILD_TYPE: Release
+      PYTHONUTF8: '1'
+      CCACHE_MAXSIZE: 4G
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Pin CMake 3.31 (Krita does not support CMake 4 yet)
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: '3.31.x'
+
+      - name: Prepare work folder
+        shell: pwsh
+        run: |
+          # use the drive with the most free space, keep the path short
+          $drive = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 0 } |
+                   Sort-Object Free -Descending | Select-Object -First 1
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[int]($_.Free/1GB)}}
+          $root = "$($drive.Name):\kd"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          # the build script expects the repository at <root>\krita
+          cmd /c mklink /J "$root\krita" "$env:GITHUB_WORKSPACE"
+          "KD_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CCACHE_DIR=$root\ccache-krita" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CCACHE_BASEDIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BOOTSTRAP_PYTHON=$((Get-Command python).Source)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "MONTH=$(Get-Date -Format yyyy-MM)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install ccache
+        shell: pwsh
+        run: |
+          $v = '4.10.2'
+          $zip = "$env:RUNNER_TEMP\ccache.zip"
+          Invoke-WebRequest "https://github.com/ccache/ccache/releases/download/v$v/ccache-$v-windows-x86_64.zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath "$env:KD_ROOT\tools"
+          $exe = (Get-ChildItem "$env:KD_ROOT\tools" -Recurse -Filter ccache.exe | Select-Object -First 1).FullName
+          "CCACHE_EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Restore downloaded dependencies
+        id: deps-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.KD_ROOT }}\cache
+          key: krita-deps-${{ env.MONTH }}
+          restore-keys: krita-deps-
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.KD_ROOT }}\ccache-krita
+          key: ccache-${{ github.ref_name }}-${{ github.sha }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-${{ github.ref_name }}-
+            ccache-
+
+      - name: Build Krita
+        shell: cmd
+        run: |
+          "%KD_ROOT%\krita\build-tools\windows\build-krita-3d.cmd"
+
+      # Saved even when the build fails or times out, so the next run
+      # continues where this one stopped instead of starting from scratch.
+      - name: Save downloaded dependencies
+        if: always() && steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.KD_ROOT }}\cache
+          key: krita-deps-${{ env.MONTH }}
+
+      - name: Save compiler cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.KD_ROOT }}\ccache-krita
+          key: ccache-${{ github.ref_name }}-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Show environment and cache statistics
+        if: always()
+        shell: cmd
+        run: |
+          if exist "%KD_ROOT%\env.bat" type "%KD_ROOT%\env.bat"
+          if defined CCACHE_EXE "%CCACHE_EXE%" -s
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $root = $env:KD_ROOT
+          $sha = "${{ github.sha }}".Substring(0, 7)
+          $name = if ("${{ github.ref_type }}" -eq 'tag') { "krita-3d-${{ github.ref_name }}-windows-x64" } else { "krita-3d-$sha-windows-x64" }
+          $pkg = "$root\package\$name"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+
+          # Everything that was installed (dependencies + Krita), minus files
+          # only needed for compiling.
+          robocopy "$root\_install" $pkg /E /NFL /NDL /NJH /NJS /NP `
+              /XD "$root\_install\include" "$root\_install\lib\cmake" "$root\_install\lib\pkgconfig" `
+                  "$root\_install\share\doc" "$root\_install\share\man" "$root\_install\mkspecs" `
+              /XF *.a *.dll.a *.lib *.pdb *.prl
+          if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE)" }
+
+          if (-not (Test-Path "$pkg\bin\krita.exe")) { throw "krita.exe is missing from the package" }
+          $plugin = Get-ChildItem $pkg -Recurse -Filter 'kritaviewport3d.dll' | Select-Object -First 1
+          if (-not $plugin) { throw "The 3D Viewport plugin (kritaviewport3d.dll) is missing from the package" }
+
+          $launcher = @(
+            '@echo off'
+            'rem Starts the Krita 3D fork from this folder.'
+            'set "KRITA_3D=%~dp0"'
+            'set "PATH=%KRITA_3D%bin;%PATH%"'
+            'if exist "%KRITA_3D%plugins" set "QT_PLUGIN_PATH=%KRITA_3D%plugins"'
+            'if exist "%KRITA_3D%lib\plugins" set "QT_PLUGIN_PATH=%KRITA_3D%lib\plugins"'
+            'if exist "%KRITA_3D%qml" set "QML2_IMPORT_PATH=%KRITA_3D%qml"'
+            'if exist "%KRITA_3D%lib\qml" set "QML2_IMPORT_PATH=%KRITA_3D%lib\qml"'
+            'start "" "%KRITA_3D%bin\krita.exe" %*'
+          )
+          Set-Content -Path "$pkg\Krita 3D.cmd" -Value $launcher -Encoding ascii
+          Copy-Item "$env:GITHUB_WORKSPACE\README.3d-fork.md" "$pkg\README.txt"
+          Copy-Item "$env:GITHUB_WORKSPACE\COPYING" "$pkg\COPYING.txt"
+
+          Push-Location "$root\package"
+          7z a -tzip -mx=5 "$name.zip" $name | Out-Null
+          Pop-Location
+          Get-Item "$root\package\$name.zip" | Format-Table Name, @{n='SizeMB';e={[int]($_.Length/1MB)}}
+          "PKG_NAME=$name" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PKG_ZIP=$root\package\$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PKG_NAME }}
+          path: ${{ env.PKG_ZIP }}
+          retention-days: 14
+          compression-level: 0
+
+      - name: Publish release (tags only)
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.PKG_ZIP }}
+          generate_release_notes: true
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            ${{ env.KD_ROOT }}\b_krita\CMakeFiles\CMakeOutput.log
+            ${{ env.KD_ROOT }}\b_krita\CMakeFiles\CMakeError.log
+            ${{ env.KD_ROOT }}\b_krita\CMakeCache.txt
+          if-no-files-found: ignore
