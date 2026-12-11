@@ -24,10 +24,13 @@
 #include <kis_image.h>
 
 #include "ModelLoader.h"
+#include "Viewport3DStrokeController.h"
 #include "Viewport3DWidget.h"
 
 Viewport3DDock::Viewport3DDock()
     : QDockWidget(i18n("3D Viewport"))
+    , m_uvOverlay(new UVOverlayData)
+    , m_strokeController(new Viewport3DStrokeController)
 {
     QWidget *page = new QWidget(this);
     QVBoxLayout *layout = new QVBoxLayout(page);
@@ -54,6 +57,24 @@ Viewport3DDock::Viewport3DDock()
     connect(m_viewModeCombo, SIGNAL(currentIndexChanged(int)), SLOT(slotViewModeChanged(int)));
     bar->addWidget(m_viewModeCombo);
 
+    QToolButton *paintButton = new QToolButton(page);
+    paintButton->setIcon(KisIconUtils::loadIcon("krita_tool_freehand"));
+    paintButton->setToolTip(i18n("Paint on the model with the current brush and layer"));
+    paintButton->setCheckable(true);
+    paintButton->setChecked(true);
+    paintButton->setAutoRaise(true);
+    connect(paintButton, SIGNAL(toggled(bool)), SLOT(slotPaintToggled(bool)));
+    bar->addWidget(paintButton);
+
+    QToolButton *uvButton = new QToolButton(page);
+    uvButton->setText(i18nc("short for UV layout overlay", "UV"));
+    uvButton->setToolTip(i18n("Show the UV layout on the 2D canvas"));
+    uvButton->setCheckable(true);
+    uvButton->setChecked(true);
+    uvButton->setAutoRaise(true);
+    connect(uvButton, SIGNAL(toggled(bool)), SLOT(slotUVOverlayToggled(bool)));
+    bar->addWidget(uvButton);
+
     QToolButton *frameButton = new QToolButton(page);
     frameButton->setIcon(KisIconUtils::loadIcon("zoom-fit"));
     frameButton->setToolTip(i18n("Frame model (F)"));
@@ -70,8 +91,10 @@ Viewport3DDock::Viewport3DDock()
     QSplitter *splitter = new QSplitter(Qt::Vertical, page);
 
     m_viewport = new Viewport3DWidget(splitter);
-    m_viewport->setToolTip(i18n("Middle drag or Alt+drag: orbit. Right drag or Shift+middle drag: pan. "
-                                "Wheel: zoom. Click: select mesh. F: frame model."));
+    m_viewport->setToolTip(i18n("Left drag: paint. Middle drag or Alt+drag: orbit. Right drag or Shift+middle drag: pan. "
+                                "Wheel: zoom. Ctrl+click: select mesh. F: frame model."));
+    m_viewport->setStrokeController(m_strokeController.data());
+    m_viewport->setPaintingEnabled(true);
     connect(frameButton, SIGNAL(clicked()), m_viewport, SLOT(frameAll()));
     connect(m_viewport, SIGNAL(selectedMeshChanged(int)), SLOT(slotViewportSelectionChanged(int)));
     splitter->addWidget(m_viewport);
@@ -123,13 +146,44 @@ void Viewport3DDock::setCanvas(KoCanvasBase *canvas)
         m_canvas->disconnectCanvasObserver(this);
     }
     m_canvas = dynamic_cast<KisCanvas2*>(canvas);
+    m_strokeController->setCanvas(m_canvas);
     m_viewport->setImage(m_canvas ? m_canvas->image() : KisImageWSP());
+
+    if (m_canvas && !m_canvas->decoration(UVOverlayDecoration::Id)) {
+        m_canvas->addDecoration(new UVOverlayDecoration(m_canvas->imageView(), m_uvOverlay));
+    }
+    syncOverlay();
 }
 
 void Viewport3DDock::unsetCanvas()
 {
     m_canvas = nullptr;
+    m_strokeController->setCanvas(nullptr);
     m_viewport->setImage(KisImageWSP());
+}
+
+void Viewport3DDock::syncOverlay()
+{
+    const int count = m_viewport->model().meshes.size();
+    m_uvOverlay->meshVisible.resize(count);
+    for (int i = 0; i < count; ++i) {
+        m_uvOverlay->meshVisible[i] = m_viewport->isMeshVisible(i);
+    }
+    m_uvOverlay->selectedMesh = m_viewport->selectedMesh();
+    if (m_canvas) {
+        m_canvas->updateCanvas();
+    }
+}
+
+void Viewport3DDock::slotPaintToggled(bool enabled)
+{
+    m_viewport->setPaintingEnabled(enabled);
+}
+
+void Viewport3DDock::slotUVOverlayToggled(bool enabled)
+{
+    m_uvOverlay->enabled = enabled;
+    syncOverlay();
 }
 
 void Viewport3DDock::slotOpenModel()
@@ -151,7 +205,9 @@ void Viewport3DDock::slotOpenModel()
     }
 
     m_viewport->setModel(model);
+    m_uvOverlay->setModel(model);
     rebuildMeshList();
+    syncOverlay();
 
     int triangles = 0;
     bool missingUVs = false;
@@ -193,6 +249,7 @@ void Viewport3DDock::slotMeshItemChanged(QTreeWidgetItem *item, int column)
 {
     if (m_updatingList || column != 0) return;
     m_viewport->setMeshVisible(item->data(0, Qt::UserRole).toInt(), item->checkState(0) == Qt::Checked);
+    syncOverlay();
 }
 
 void Viewport3DDock::slotListSelectionChanged()
@@ -212,6 +269,7 @@ void Viewport3DDock::slotViewportSelectionChanged(int index)
         m_meshList->scrollToItem(item);
     }
     m_updatingList = false;
+    syncOverlay();
 }
 
 void Viewport3DDock::slotShowAll()
@@ -222,6 +280,7 @@ void Viewport3DDock::slotShowAll()
         m_viewport->setMeshVisible(i, true);
     }
     m_updatingList = false;
+    syncOverlay();
 }
 
 void Viewport3DDock::slotIsolateSelected()
@@ -235,4 +294,5 @@ void Viewport3DDock::slotIsolateSelected()
         m_viewport->setMeshVisible(i, visible);
     }
     m_updatingList = false;
+    syncOverlay();
 }

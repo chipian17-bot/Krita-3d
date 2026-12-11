@@ -40,6 +40,8 @@ bool ModelLoader::load(const QString &path, Viewport3DModel &model, QString *err
     Assimp::Importer importer;
     // Points and lines cannot be painted on, drop them early.
     importer.SetPropertyInteger(AI_CONFIG_PP_SBP_REMOVE, aiPrimitiveType_POINT | aiPrimitiveType_LINE);
+    // keep one entry per mesh instead of merging meshes that share a material
+    importer.SetPropertyBool(AI_CONFIG_PP_PTV_KEEP_HIERARCHY, true);
 
     const unsigned int flags = aiProcess_Triangulate
             | aiProcess_PreTransformVertices // bake the node hierarchy into world space

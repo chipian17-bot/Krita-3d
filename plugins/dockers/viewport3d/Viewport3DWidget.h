@@ -11,6 +11,7 @@
 #include <QOpenGLWidget>
 #include <QMatrix4x4>
 #include <QPointer>
+#include <QImage>
 #include <QRect>
 #include <QScopedPointer>
 #include <QTimer>
@@ -24,6 +25,8 @@ class QOpenGLShaderProgram;
 class QOpenGLBuffer;
 class QOpenGLVertexArrayObject;
 class QOpenGLFramebufferObject;
+class QTabletEvent;
+class Viewport3DStrokeController;
 
 /**
  * OpenGL view of the imported model. The open Krita document's composited
@@ -66,7 +69,15 @@ public:
     void setSelectedMesh(int index);
 
     /// Mesh index and texture coordinate under a widget position.
-    PickResult pick(const QPoint &widgetPos);
+    PickResult pick(const QPointF &widgetPos);
+
+    /// Image pixel position of a pick result, if the mesh has UVs and an image is set.
+    bool imagePosition(const PickResult &pick, QPointF *imagePos) const;
+
+    /// Painting on the model: left drag paints when a controller is set and painting is enabled.
+    void setStrokeController(Viewport3DStrokeController *controller);
+    bool isPaintingEnabled() const { return m_paintingEnabled; }
+    void setPaintingEnabled(bool enabled);
 
 public Q_SLOTS:
     void frameAll();
@@ -84,6 +95,7 @@ protected:
     void mouseReleaseEvent(QMouseEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
+    void tabletEvent(QTabletEvent *event) override;
 
 private Q_SLOTS:
     void slotImageUpdated(const QRect &rect);
@@ -101,6 +113,13 @@ private:
     void ensureShadowMap();
     void renderShadowMap(const QMatrix4x4 &lightMatrix);
     void drawMesh(int index);
+    void viewChanged();
+    void renderPickCache();
+
+    // painting
+    bool paintPress(const QPointF &pos, QEvent *event);
+    void paintMove(const QPointF &pos, QEvent *event);
+    void paintRelease();
 
     QMatrix4x4 viewMatrix() const;
     QMatrix4x4 projectionMatrix() const;
@@ -143,10 +162,21 @@ private:
     float m_sceneRadius {1.0f};
 
     // interaction
-    enum class Drag { None, Orbit, Pan, Click };
+    enum class Drag { None, Orbit, Pan, Click, Paint };
     Drag m_drag {Drag::None};
     QPoint m_lastMousePos;
     QPoint m_pressPos;
+
+    // pick buffers, re-rendered only when the view changes
+    bool m_pickCacheValid {false};
+    QImage m_pickIds;
+    QImage m_pickUVs;
+
+    Viewport3DStrokeController *m_strokeController {nullptr};
+    bool m_paintingEnabled {true};
+    bool m_strokeOnSurface {false};
+    QPointF m_lastStrokeImagePos;
+    bool m_tabletDown {false};
 };
 
 #endif

@@ -7,6 +7,7 @@
 #include "Viewport3DWidget.h"
 
 #include <QImage>
+#include <QTabletEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QOpenGLBuffer>
@@ -20,6 +21,9 @@
 #include <kis_debug.h>
 #include <kis_image.h>
 #include <kis_paint_device.h>
+#include <KoPointerEvent.h>
+
+#include "Viewport3DStrokeController.h"
 
 namespace
 {
@@ -237,6 +241,9 @@ Viewport3DWidget::Viewport3DWidget(QWidget *parent)
 
 Viewport3DWidget::~Viewport3DWidget()
 {
+    if (context()) {
+        disconnect(context(), nullptr, this, nullptr);
+    }
     if (m_glReady) {
         makeCurrent();
         releaseMeshes();
@@ -260,6 +267,7 @@ void Viewport3DWidget::setModel(const Viewport3DModel &model)
     m_meshVisible = QVector<bool>(m_model.meshes.size(), true);
     m_selectedMesh = -1;
     m_meshesDirty = true;
+    m_pickCacheValid = false;
     frameAll();
     Q_EMIT selectedMeshChanged(-1);
 }
@@ -280,7 +288,7 @@ void Viewport3DWidget::setMeshVisible(int index, bool visible)
 {
     if (index < 0 || index >= m_meshVisible.size() || m_meshVisible[index] == visible) return;
     m_meshVisible[index] = visible;
-    update();
+    viewChanged();
 }
 
 void Viewport3DWidget::setSelectedMesh(int index)
@@ -302,7 +310,7 @@ void Viewport3DWidget::frameAll()
         m_sceneRadius = qMax(0.0001f, (m_model.boundsMax - m_model.boundsMin).length() * 0.5f);
     }
     m_distance = m_sceneRadius / qSin(qDegreesToRadians(22.5f)) * 1.05f;
-    update();
+    viewChanged();
 }
 
 // ---------------------------------------------------------------------------
@@ -446,6 +454,11 @@ void Viewport3DWidget::initializeGL()
     connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, [this]() {
         makeCurrent();
         releaseMeshes();
+        if (m_texture) glDeleteTextures(1, &m_texture);
+        if (m_shadowTex) glDeleteTextures(1, &m_shadowTex);
+        if (m_shadowFbo) glDeleteFramebuffers(1, &m_shadowFbo);
+        m_texture = m_shadowTex = m_shadowFbo = 0;
+        m_pickCacheValid = false;
         doneCurrent();
         m_glReady = false;
     });
@@ -584,6 +597,13 @@ void Viewport3DWidget::resizeGL(int w, int h)
 {
     Q_UNUSED(w);
     Q_UNUSED(h);
+    m_pickCacheValid = false;
+}
+
+void Viewport3DWidget::viewChanged()
+{
+    m_pickCacheValid = false;
+    update();
 }
 
 void Viewport3DWidget::drawMesh(int index)
@@ -671,16 +691,13 @@ void Viewport3DWidget::paintGL()
     glDisable(GL_DEPTH_TEST);
 }
 
-Viewport3DWidget::PickResult Viewport3DWidget::pick(const QPoint &widgetPos)
+void Viewport3DWidget::renderPickCache()
 {
-    PickResult result;
-    if (!m_glReady || m_model.isEmpty() || !rect().contains(widgetPos)) return result;
-
     makeCurrent();
     if (m_meshesDirty) uploadMeshes();
 
     const qreal dpr = devicePixelRatioF();
-    const QSize size(int(width() * dpr), int(height() * dpr));
+    const QSize size(qMax(1, int(width() * dpr)), qMax(1, int(height() * dpr)));
     QOpenGLFramebufferObject fbo(size, QOpenGLFramebufferObject::Depth);
     fbo.bind();
     glViewport(0, 0, size.width(), size.height());
@@ -689,13 +706,10 @@ Viewport3DWidget::PickResult Viewport3DWidget::pick(const QPoint &widgetPos)
     glDisable(GL_BLEND);
 
     const QMatrix4x4 viewProj = projectionMatrix() * viewMatrix();
-    const int px = qBound(0, int(widgetPos.x() * dpr), size.width() - 1);
-    const int py = qBound(0, size.height() - 1 - int(widgetPos.y() * dpr), size.height() - 1);
-
     m_pickProgram->bind();
     m_pickProgram->setUniformValue("uViewProj", viewProj);
 
-    uchar pixel[2][4] = {};
+    QImage *targets[2] = {&m_pickIds, &m_pickUVs};
     for (int pass = 0; pass < 2; ++pass) {
         glClearColor(0, 0, 0, 0);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -705,25 +719,136 @@ Viewport3DWidget::PickResult Viewport3DWidget::pick(const QPoint &widgetPos)
             m_pickProgram->setUniformValue("uMeshId", float(i));
             drawMesh(i);
         }
-        glReadPixels(px, py, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel[pass]);
+        // rows come back bottom-up
+        *targets[pass] = QImage(size, QImage::Format_RGBA8888);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glReadPixels(0, 0, size.width(), size.height(), GL_RGBA, GL_UNSIGNED_BYTE, targets[pass]->bits());
     }
     m_pickProgram->release();
     fbo.release();
     glDisable(GL_DEPTH_TEST);
     doneCurrent();
 
-    const int id = pixel[0][0] * 256 + pixel[0][1];
-    if (id > 0) {
-        result.mesh = id - 1;
-        result.u = (pixel[1][0] * 256 + pixel[1][1]) / 65535.0f;
-        result.v = (pixel[1][2] * 256 + pixel[1][3]) / 65535.0f;
+    m_pickCacheValid = true;
+}
+
+Viewport3DWidget::PickResult Viewport3DWidget::pick(const QPointF &widgetPos)
+{
+    PickResult result;
+    if (!m_glReady || m_model.isEmpty() || !QRectF(rect()).contains(widgetPos)) return result;
+
+    if (!m_pickCacheValid) renderPickCache();
+
+    const qreal dpr = devicePixelRatioF();
+    const int w = m_pickIds.width();
+    const int h = m_pickIds.height();
+    const int px = qBound(0, int(widgetPos.x() * dpr), w - 1);
+    const int py = qBound(0, h - 1 - int(widgetPos.y() * dpr), h - 1);
+
+    const uchar *id = m_pickIds.constScanLine(py) + px * 4;
+    const uchar *uv = m_pickUVs.constScanLine(py) + px * 4;
+    const int meshId = id[0] * 256 + id[1];
+    if (meshId > 0) {
+        result.mesh = meshId - 1;
+        result.u = (uv[0] * 256 + uv[1]) / 65535.0f;
+        result.v = (uv[2] * 256 + uv[3]) / 65535.0f;
     }
     return result;
 }
 
+bool Viewport3DWidget::imagePosition(const PickResult &pick, QPointF *imagePos) const
+{
+    if (!pick.isValid() || !m_image || pick.mesh >= m_model.meshes.size() || !m_model.meshes[pick.mesh].hasUVs) {
+        return false;
+    }
+    const QRect b = m_image->bounds();
+    *imagePos = QPointF(b.x() + pick.u * b.width(), b.y() + (1.0 - pick.v) * b.height());
+    return true;
+}
+
 // ---------------------------------------------------------------------------
-// Input: MMB or Alt+LMB orbit, Shift+MMB or RMB pan, wheel zoom,
-//        LMB click selects the mesh under the cursor, F frames the model.
+// Painting
+// ---------------------------------------------------------------------------
+
+void Viewport3DWidget::setStrokeController(Viewport3DStrokeController *controller)
+{
+    m_strokeController = controller;
+}
+
+void Viewport3DWidget::setPaintingEnabled(bool enabled)
+{
+    m_paintingEnabled = enabled;
+    setCursor(enabled ? Qt::CrossCursor : Qt::ArrowCursor);
+}
+
+namespace
+{
+KoPointerEvent *makePointerEvent(QEvent *event, const QPointF &imagePos)
+{
+    if (event->type() == QEvent::TabletPress || event->type() == QEvent::TabletMove || event->type() == QEvent::TabletRelease) {
+        return new KoPointerEvent(static_cast<QTabletEvent*>(event), imagePos);
+    }
+    return new KoPointerEvent(static_cast<QMouseEvent*>(event), imagePos);
+}
+} // namespace
+
+bool Viewport3DWidget::paintPress(const QPointF &pos, QEvent *event)
+{
+    if (!m_strokeController || !m_paintingEnabled) return false;
+    QPointF imagePos;
+    m_strokeOnSurface = false;
+    if (imagePosition(pick(pos), &imagePos)) {
+        QScopedPointer<KoPointerEvent> ev(makePointerEvent(event, imagePos));
+        m_strokeOnSurface = m_strokeController->begin(ev.data(), imagePos);
+        if (!m_strokeOnSurface) return false; // nothing paintable, fall back to navigation
+        m_lastStrokeImagePos = imagePos;
+    }
+    // pressing on empty space still starts a stroke gesture: it begins once
+    // the cursor reaches the model
+    return true;
+}
+
+void Viewport3DWidget::paintMove(const QPointF &pos, QEvent *event)
+{
+    QPointF imagePos;
+    if (!imagePosition(pick(pos), &imagePos)) {
+        // left the model: lift the brush
+        if (m_strokeOnSurface) {
+            m_strokeController->end();
+            m_strokeOnSurface = false;
+        }
+        return;
+    }
+
+    QScopedPointer<KoPointerEvent> ev(makePointerEvent(event, imagePos));
+
+    // Crossing a UV seam jumps across the texture. Restart the stroke there
+    // instead of drawing a line through unrelated texture islands.
+    const QRect b = m_image->bounds();
+    const qreal seamJump = qMax<qreal>(32.0, 0.06 * qMax(b.width(), b.height()));
+    const bool jumped = m_strokeOnSurface && QLineF(m_lastStrokeImagePos, imagePos).length() > seamJump;
+
+    if (!m_strokeOnSurface || jumped) {
+        if (jumped) m_strokeController->end();
+        m_strokeOnSurface = m_strokeController->begin(ev.data(), imagePos);
+    } else {
+        m_strokeController->move(ev.data(), imagePos);
+    }
+    m_lastStrokeImagePos = imagePos;
+}
+
+void Viewport3DWidget::paintRelease()
+{
+    if (m_strokeOnSurface && m_strokeController) {
+        m_strokeController->end();
+    }
+    m_strokeOnSurface = false;
+}
+
+// ---------------------------------------------------------------------------
+// Input: LMB paints on the model (or orbits when painting is off),
+//        MMB or Alt+LMB orbit, Shift+MMB or RMB pan, wheel zoom,
+//        Ctrl+click selects the mesh under the cursor, F frames the model.
 // ---------------------------------------------------------------------------
 
 void Viewport3DWidget::mousePressEvent(QMouseEvent *event)
@@ -732,13 +857,18 @@ void Viewport3DWidget::mousePressEvent(QMouseEvent *event)
     m_pressPos = event->pos();
     const bool alt = event->modifiers() & Qt::AltModifier;
     const bool shift = event->modifiers() & Qt::ShiftModifier;
+    const bool ctrl = event->modifiers() & Qt::ControlModifier;
 
     if (event->button() == Qt::MiddleButton || (event->button() == Qt::LeftButton && alt)) {
         m_drag = shift ? Drag::Pan : Drag::Orbit;
     } else if (event->button() == Qt::RightButton) {
         m_drag = Drag::Pan;
     } else if (event->button() == Qt::LeftButton) {
-        m_drag = Drag::Click;
+        if (!ctrl && paintPress(event->localPos(), event)) {
+            m_drag = Drag::Paint;
+        } else {
+            m_drag = Drag::Click;
+        }
     }
     event->accept();
 }
@@ -748,40 +878,84 @@ void Viewport3DWidget::mouseMoveEvent(QMouseEvent *event)
     const QPoint delta = event->pos() - m_lastMousePos;
     m_lastMousePos = event->pos();
 
+    if (m_drag == Drag::Paint) {
+        paintMove(event->localPos(), event);
+        event->accept();
+        return;
+    }
+
     if (m_drag == Drag::Click && (event->pos() - m_pressPos).manhattanLength() > 4) {
-        // left drag without a paint tool orbits for now
+        // left drag that is not painting orbits
         m_drag = Drag::Orbit;
     }
 
     if (m_drag == Drag::Orbit) {
         m_yaw -= delta.x() * 0.4f;
         m_pitch = qBound(-89.0f, m_pitch + delta.y() * 0.4f, 89.0f);
-        update();
+        viewChanged();
     } else if (m_drag == Drag::Pan) {
         const QMatrix4x4 inv = viewMatrix().inverted();
         const QVector3D right = inv.mapVector(QVector3D(1, 0, 0));
         const QVector3D up = inv.mapVector(QVector3D(0, 1, 0));
         const float scale = 2.0f * m_distance * qTan(qDegreesToRadians(22.5f)) / qMax(1, height());
         m_target += (-delta.x() * right + delta.y() * up) * scale;
-        update();
+        viewChanged();
     }
     event->accept();
 }
 
 void Viewport3DWidget::mouseReleaseEvent(QMouseEvent *event)
 {
-    if (m_drag == Drag::Click && event->button() == Qt::LeftButton) {
-        setSelectedMesh(pick(event->pos()).mesh);
+    if (m_drag == Drag::Paint) {
+        paintRelease();
+    } else if (m_drag == Drag::Click && event->button() == Qt::LeftButton) {
+        setSelectedMesh(pick(event->localPos()).mesh);
     }
     m_drag = Drag::None;
     event->accept();
 }
 
+void Viewport3DWidget::tabletEvent(QTabletEvent *event)
+{
+    // Only the pen tip paints. Everything else (navigation with pen buttons)
+    // goes through the synthesized mouse events.
+    switch (event->type()) {
+    case QEvent::TabletPress:
+        if (event->button() == Qt::LeftButton && !(event->modifiers() & (Qt::AltModifier | Qt::ControlModifier))
+                && paintPress(event->posF(), event)) {
+            m_tabletDown = true;
+            m_drag = Drag::Paint;
+            event->accept();
+            return;
+        }
+        break;
+    case QEvent::TabletMove:
+        if (m_tabletDown) {
+            paintMove(event->posF(), event);
+            event->accept();
+            return;
+        }
+        break;
+    case QEvent::TabletRelease:
+        if (m_tabletDown) {
+            paintRelease();
+            m_tabletDown = false;
+            m_drag = Drag::None;
+            event->accept();
+            return;
+        }
+        break;
+    default:
+        break;
+    }
+    event->ignore();
+}
+
 void Viewport3DWidget::wheelEvent(QWheelEvent *event)
 {
     const float steps = event->angleDelta().y() / 120.0f;
-    m_distance = qBound(m_sceneRadius * 0.05f, m_distance * qPow(0.85f, steps), m_sceneRadius * 50.0f);
-    update();
+    m_distance = qBound(m_sceneRadius * 0.05f, m_distance * float(qPow(0.85f, steps)), m_sceneRadius * 50.0f);
+    viewChanged();
     event->accept();
 }
 
