@@ -45,7 +45,28 @@ on the 2D canvas (the selected mesh is drawn in orange).
   some precision in painted areas.
 - The model is not saved with the document yet.
 
-## Building
+## Building on Windows
+
+Krita builds on Windows with the LLVM-MinGW compiler and Krita's prebuilt
+dependencies. Opening the folder in Visual Studio does not work (Krita does
+not support MSVC, and the dependencies such as Qt and ECM are not on your
+machine yet).
+
+1. Install **Git** (https://git-scm.com/download/win), **CMake 3.31.x**
+   (https://cmake.org/download/, not 4.x; tick "Add CMake to the PATH") and
+   **Python 3.13** (https://www.python.org/downloads/, 64-bit installer).
+2. Put this repository at `C:\krita-dev\krita` (short path, no spaces):
+   `git clone https://github.com/chipian17-bot/Krita-3d.git C:\krita-dev\krita`
+   or extract the ZIP there.
+3. Open **Command Prompt** (not PowerShell) and run
+   `C:\krita-dev\krita\build-tools\windows\build-krita-3d.cmd`.
+   It downloads the compiler, Ninja and Krita's dependencies, builds Assimp,
+   then builds and installs Krita into `C:\krita-dev\_install`. The first run
+   needs several GB of downloads and 1-3 hours of compiling. Running it again
+   only rebuilds what changed.
+4. Start Krita with `C:\krita-dev\run-krita-3d.cmd`.
+
+## Building on Linux / macOS
 
 Build Krita as usual. The docker is built when Assimp 5 is found
 (`libassimp-dev` on Debian/Ubuntu). Code: `plugins/dockers/viewport3d`.
