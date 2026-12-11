@@ -91,10 +91,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.KD_ROOT }}\ccache-krita
-          key: ccache-${{ github.ref_name }}-${{ github.sha }}-${{ github.run_attempt }}
+          key: ccache-clang-${{ github.ref_name }}-${{ github.sha }}-${{ github.run_attempt }}
           restore-keys: |
-            ccache-${{ github.ref_name }}-
-            ccache-
+            ccache-clang-${{ github.ref_name }}-
+            ccache-clang-
 
       - name: Build Krita
         shell: cmd
@@ -115,7 +115,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ env.KD_ROOT }}\ccache-krita
-          key: ccache-${{ github.ref_name }}-${{ github.sha }}-${{ github.run_attempt }}
+          key: ccache-clang-${{ github.ref_name }}-${{ github.sha }}-${{ github.run_attempt }}
 
       - name: Show environment and cache statistics
         if: always()

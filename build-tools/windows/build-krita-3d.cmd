@@ -113,6 +113,12 @@ if not exist "%ROOT%\env.bat" (echo ERROR: setup-env.py did not create env.bat &
 
 call "%ROOT%\env.bat" || goto :fail
 
+rem Use LLVM-MinGW explicitly. Krita's prebuilt dependencies are built with
+rem it (libc++); another MinGW on PATH (for example GCC in C:\mingw64) would
+rem compile but fail to link against them.
+set "PATH=%LLVM_MINGW%\bin;%NINJA_DIR%;%PATH%"
+set "COMPILER_ARGS=-DCMAKE_C_COMPILER=%LLVM_MINGW:\=/%/bin/clang.exe -DCMAKE_CXX_COMPILER=%LLVM_MINGW:\=/%/bin/clang++.exe -DCMAKE_RC_COMPILER=%LLVM_MINGW:\=/%/bin/x86_64-w64-mingw32-windres.exe"
+
 rem --- 5. Assimp (3D model import), not part of Krita's prebuilt deps -------
 if not exist "%INSTALL%\lib\cmake\assimp-5.4\assimpConfig.cmake" (
     echo === Building Assimp %ASSIMP_TAG%
@@ -126,17 +132,24 @@ if not exist "%INSTALL%\lib\cmake\assimp-5.4\assimpConfig.cmake" (
         -DASSIMP_NO_EXPORT=ON ^
         -DASSIMP_WARNINGS_AS_ERRORS=OFF ^
         -DASSIMP_INSTALL_PDB=OFF ^
-        -DASSIMP_BUILD_ZLIB=ON %LAUNCHER_ARGS% || goto :fail
+        -DASSIMP_BUILD_ZLIB=ON %COMPILER_ARGS% %LAUNCHER_ARGS% || goto :fail
     ninja -C "%ROOT%\b_assimp" -j %JOBS% install || goto :fail
 )
 
 rem --- 6. configure and build Krita ------------------------------------------
+rem A build folder configured earlier with another compiler cannot be reused.
+if exist "%BUILD%\CMakeCache.txt" (
+    findstr /i /c:"%LLVM_MINGW:\=/%/bin/clang++.exe" "%BUILD%\CMakeCache.txt" >nul || (
+        echo === Build folder was set up with another compiler, starting it fresh
+        rmdir /s /q "%BUILD%"
+    )
+)
 if not exist "%BUILD%\build.ninja" (
     echo === Configuring Krita
     cmake -S "%SRC%" -B "%BUILD%" -G Ninja ^
         -DCMAKE_BUILD_TYPE=%BUILD_TYPE% ^
         -DCMAKE_INSTALL_PREFIX="%INSTALL%" ^
-        -DCMAKE_PREFIX_PATH="%INSTALL%" %LAUNCHER_ARGS% ^
+        -DCMAKE_PREFIX_PATH="%INSTALL%" %COMPILER_ARGS% %LAUNCHER_ARGS% ^
         -DBUILD_TESTING=OFF ^
         -DKRITA_ENABLE_PCH=OFF ^
         -DHIDE_SAFE_ASSERTS=ON || goto :fail
