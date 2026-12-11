@@ -85,8 +85,9 @@ void UVOverlayDecoration::drawDecoration(QPainter &gc, const QRectF &updateArea,
     gc.setTransform(uvToImage * converter->imageToWidgetTransform());
     gc.setRenderHint(QPainter::Antialiasing, true);
 
-    QPen pen(QColor(255, 255, 255, 110), 0); // cosmetic
-    QPen selectedPen(QColor(255, 158, 51, 230), 0);
+    // cyan and orange read on both light and dark textures; width 0 = cosmetic
+    QPen pen(QColor(0, 170, 255, 150), 0);
+    QPen selectedPen(QColor(255, 140, 0, 230), 0);
 
     for (int i = 0; i < m_data->meshEdges.size(); ++i) {
         if (i >= m_data->meshVisible.size() || !m_data->meshVisible[i] || i == m_data->selectedMesh) continue;
