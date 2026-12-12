@@ -51,7 +51,8 @@ GitHub Actions builds Windows on every push to `main`
 (`.github/workflows/windows-build.yml`). Open the repository's **Actions**
 tab, pick the latest "Windows build" run and download the zip under
 **Artifacts**. Unzip it to a short path such as `C:\Krita3D` and run
-`Krita 3D.cmd`. Pushing a tag like `v0.1.0` also publishes the zip as a
+`Krita 3D.cmd` (not `bin\\krita.exe` directly, it needs the paths the
+launcher sets). Pushing a tag like `v0.1.0` also publishes the zip as a
 Release. The first build can take most of the 6-hour job limit; if it times
 out, press "Re-run jobs": it continues from the saved caches.
 
