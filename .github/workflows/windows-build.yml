@@ -138,6 +138,7 @@ jobs:
           robocopy "$root\_install" $pkg /E /NFL /NDL /NJH /NJS /NP `
               /XD "$root\_install\include" "$root\_install\lib\cmake" "$root\_install\lib\pkgconfig" `
                   "$root\_install\share\doc" "$root\_install\share\man" "$root\_install\mkspecs" `
+                  "$root\_install\lib\site-packages\pyqtbuild" `
               /XF *.a *.dll.a *.lib *.pdb *.prl
           if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE)" }
 
@@ -156,17 +157,31 @@ jobs:
           foreach ($d in @("$pkg\bin", "$pkg\lib")) {
             if (Test-Path $d) { Get-ChildItem $d -Filter *.dll | ForEach-Object { $have[$_.Name.ToLower()] = $true } }
           }
+          # Windows looks next to the binary first, then on PATH (bin, lib).
+          # Command line tools other than Krita's own (e.g. ICU's genbrk) are
+          # never run by Krita, so a gap there is only reported.
           $missing = @{}
+          $warnings = @{}
           Get-ChildItem $pkg -Recurse -Include *.exe, *.dll | ForEach-Object {
             $bin = $_.FullName
+            $dir = $_.DirectoryName
+            $rel0 = $_.FullName.Substring($pkg.Length + 1).ToLower()
+            # optional: command line tools, and Python extension modules that
+            # are only loaded when a Python script imports them
+            $isTool = (($_.Extension -eq '.exe') -and -not $_.Name.ToLower().StartsWith('krita')) -or
+                      $rel0.StartsWith('python\') -or $rel0.StartsWith('lib\site-packages\')
             & "$llvm\bin\llvm-readobj.exe" --coff-imports $bin 2>$null |
               Select-String -Pattern '^\s*Name:\s*(\S+\.dll)\s*$' | ForEach-Object {
                 $dll = $_.Matches[0].Groups[1].Value.ToLower()
                 if ($have[$dll] -or $dll.StartsWith('api-ms-win-') -or $dll.StartsWith('ext-ms-')) { return }
+                if (Test-Path "$dir\$dll") { return }
                 if (Test-Path "$env:WINDIR\System32\$dll") { return }
-                if (-not $missing[$dll]) { $missing[$dll] = $bin.Substring($pkg.Length + 1) }
+                $rel = $bin.Substring($pkg.Length + 1)
+                if ($isTool) { if (-not $warnings[$dll]) { $warnings[$dll] = $rel } }
+                elseif (-not $missing[$dll]) { $missing[$dll] = $rel }
               }
           }
+          $warnings.GetEnumerator() | Sort-Object Name | ForEach-Object { Write-Host "note: $($_.Name) not found (only needed by the optional $($_.Value))" }
           if ($missing.Count -gt 0) {
             $missing.GetEnumerator() | Sort-Object Name | ForEach-Object { Write-Host "MISSING $($_.Name)  (needed by $($_.Value))" }
             throw "The package is missing $($missing.Count) DLL(s), see the list above"
