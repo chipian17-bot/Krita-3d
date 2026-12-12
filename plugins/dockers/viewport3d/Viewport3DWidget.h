@@ -52,6 +52,13 @@ public:
         bool isValid() const { return mesh >= 0; }
     };
 
+    struct CameraState {
+        QVector3D target;
+        float yaw {35.0f};
+        float pitch {20.0f};
+        float distance {3.0f};
+    };
+
     explicit Viewport3DWidget(QWidget *parent = nullptr);
     ~Viewport3DWidget() override;
 
@@ -59,6 +66,9 @@ public:
     const Viewport3DModel &model() const { return m_model; }
 
     void setImage(KisImageWSP image);
+
+    CameraState cameraState() const;
+    void setCameraState(const CameraState &state);
 
     ViewMode viewMode() const { return m_viewMode; }
     void setViewMode(ViewMode mode);
@@ -119,6 +129,8 @@ public Q_SLOTS:
 
 Q_SIGNALS:
     void selectedMeshChanged(int index);
+    /// The camera moved.
+    void cameraChanged();
 
 protected:
     void initializeGL() override;

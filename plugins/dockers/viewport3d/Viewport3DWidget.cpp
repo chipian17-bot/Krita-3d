@@ -723,8 +723,29 @@ void Viewport3DWidget::resizeGL(int w, int h)
     m_pickCacheValid = false;
 }
 
+Viewport3DWidget::CameraState Viewport3DWidget::cameraState() const
+{
+    CameraState state;
+    state.target = m_target;
+    state.yaw = m_yaw;
+    state.pitch = m_pitch;
+    state.distance = m_distance;
+    return state;
+}
+
+void Viewport3DWidget::setCameraState(const CameraState &state)
+{
+    if (m_projActive) return;
+    m_target = state.target;
+    m_yaw = state.yaw;
+    m_pitch = qBound(-89.0f, state.pitch, 89.0f);
+    m_distance = qBound(m_sceneRadius * 0.05f, state.distance, m_sceneRadius * 50.0f);
+    viewChanged();
+}
+
 void Viewport3DWidget::viewChanged()
 {
+    Q_EMIT cameraChanged();
     m_pickCacheValid = false;
     m_shadowDirty = true; // the light follows the camera
     m_outlineValid = false;

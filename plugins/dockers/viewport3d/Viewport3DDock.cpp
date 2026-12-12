@@ -12,6 +12,7 @@
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QLabel>
 #include <QMessageBox>
 #include <QSplitter>
@@ -23,8 +24,14 @@
 #include <klocalizedstring.h>
 #include <kis_icon_utils.h>
 #include <kis_image.h>
+#include <kis_paint_device.h>
+#include <KisDocument.h>
+#include <kundo2stack.h>
+#include <KisViewManager.h>
+#include <KisView.h>
 
 #include "ModelLoader.h"
+#include "TextureExport.h"
 #include "Viewport3DStrokeController.h"
 #include "Viewport3DWidget.h"
 
@@ -68,13 +75,16 @@ Viewport3DDock::Viewport3DDock()
     bar->addWidget(paintButton);
 
     QComboBox *paintModeCombo = new QComboBox(page);
-    paintModeCombo->addItem(i18n("Projection"), int(Viewport3DStrokeController::Projection));
+    m_paintModeCombo = paintModeCombo;
     paintModeCombo->addItem(i18n("UV space"), int(Viewport3DStrokeController::UVSpace));
-    paintModeCombo->setToolTip(i18n("Projection: brushes keep their on-screen shape and cross UV seams. "
-                                     "UV space: dabs are placed directly in the texture."));
+    paintModeCombo->addItem(i18n("Projection"), int(Viewport3DStrokeController::Projection));
+    paintModeCombo->setToolTip(i18n("UV space: dabs are placed directly in the texture. "
+                                     "Projection: brushes keep their on-screen shape and cross UV seams."));
     bar->addWidget(paintModeCombo);
 
     QToolButton *lockSizeButton = new QToolButton(page);
+    m_lockSizeButton = lockSizeButton;
+    lockSizeButton->setEnabled(false); // UV space is the default
     lockSizeButton->setIcon(KisIconUtils::loadIcon("brush-size-increase"));
     lockSizeButton->setToolTip(i18n("Keep the brush size on the model: the size is measured in texture pixels, "
                                     "so zooming the view doesn't change how big the stroke is on the surface. "
@@ -85,6 +95,7 @@ Viewport3DDock::Viewport3DDock()
     connect(lockSizeButton, &QToolButton::toggled, this, [this](bool on) {
         m_strokeController->setLockBrushSize(on);
         m_viewport->update();
+        slotStateChanged();
     });
     bar->addWidget(lockSizeButton);
 
@@ -95,9 +106,11 @@ Viewport3DDock::Viewport3DDock()
         // UV space strokes are always sized in texture pixels
         lockSizeButton->setEnabled(mode == Viewport3DStrokeController::Projection);
         m_viewport->update();
+        slotStateChanged();
     });
 
     QToolButton *uvButton = new QToolButton(page);
+    m_uvButton = uvButton;
     uvButton->setText(i18nc("short for UV layout overlay", "UV"));
     uvButton->setToolTip(i18n("Show the UV layout on the 2D canvas"));
     uvButton->setCheckable(true);
@@ -105,6 +118,13 @@ Viewport3DDock::Viewport3DDock()
     uvButton->setAutoRaise(true);
     connect(uvButton, SIGNAL(toggled(bool)), SLOT(slotUVOverlayToggled(bool)));
     bar->addWidget(uvButton);
+
+    QToolButton *exportButton = new QToolButton(page);
+    exportButton->setIcon(KisIconUtils::loadIcon("document-export"));
+    exportButton->setToolTip(i18n("Export the texture with seam padding, for game engines and Blender"));
+    exportButton->setAutoRaise(true);
+    connect(exportButton, SIGNAL(clicked()), SLOT(slotExportTexture()));
+    bar->addWidget(exportButton);
 
     QToolButton *frameButton = new QToolButton(page);
     frameButton->setIcon(KisIconUtils::loadIcon("zoom-fit"));
@@ -143,6 +163,11 @@ Viewport3DDock::Viewport3DDock()
     m_viewport->setPaintingEnabled(true);
     connect(frameButton, SIGNAL(clicked()), m_viewport, SLOT(frameAll()));
     connect(m_viewport, SIGNAL(selectedMeshChanged(int)), SLOT(slotViewportSelectionChanged(int)));
+    connect(m_viewport, SIGNAL(cameraChanged()), SLOT(slotStateChanged()));
+
+    m_stateTimer.setSingleShot(true);
+    m_stateTimer.setInterval(1000);
+    connect(&m_stateTimer, SIGNAL(timeout()), SLOT(slotStoreState()));
     splitter->addWidget(m_viewport);
 
     QWidget *listPage = new QWidget(splitter);
@@ -196,6 +221,10 @@ void Viewport3DDock::setCanvas(KoCanvasBase *canvas)
     if (m_canvas) {
         m_canvas->disconnectCanvasObserver(this);
     }
+    // the previous document keeps its latest view
+    if (m_stateDirty) storeState(false);
+    if (KisDocument *doc = document()) doc->disconnect(this);
+
     m_canvas = dynamic_cast<KisCanvas2*>(canvas);
     m_strokeController->setCanvas(m_canvas);
     m_viewport->setImage(m_canvas ? m_canvas->image() : KisImageWSP());
@@ -203,11 +232,17 @@ void Viewport3DDock::setCanvas(KoCanvasBase *canvas)
     if (m_canvas && !m_canvas->decoration(UVOverlayDecoration::Id)) {
         m_canvas->addDecoration(new UVOverlayDecoration(m_canvas->imageView(), m_uvOverlay));
     }
+    if (KisDocument *doc = document()) {
+        connect(doc, SIGNAL(modified(bool)), this, SLOT(slotDocumentModified(bool)));
+    }
+    restoreFromDocument();
     syncOverlay();
 }
 
 void Viewport3DDock::unsetCanvas()
 {
+    if (m_stateDirty) storeState(false);
+    if (KisDocument *doc = document()) doc->disconnect(this);
     m_canvas = nullptr;
     m_strokeController->setCanvas(nullptr);
     m_viewport->setImage(KisImageWSP());
@@ -224,6 +259,213 @@ void Viewport3DDock::syncOverlay()
     m_uvOverlay->generation++;
     if (m_canvas) {
         m_canvas->updateCanvas();
+    }
+    slotStateChanged();
+}
+
+// ---------------------------------------------------------------------------
+// Saving the model and view with the document
+// ---------------------------------------------------------------------------
+
+KisDocument *Viewport3DDock::document() const
+{
+    return m_canvas && m_canvas->imageView() ? m_canvas->imageView()->document() : nullptr;
+}
+
+Viewport3DDocumentState::View Viewport3DDock::currentView() const
+{
+    Viewport3DDocumentState::View view;
+    const Viewport3DWidget::CameraState camera = m_viewport->cameraState();
+    view.valid = true;
+    view.target = camera.target;
+    view.yaw = camera.yaw;
+    view.pitch = camera.pitch;
+    view.distance = camera.distance;
+    for (int i = 0; i < m_viewport->model().meshes.size(); ++i) {
+        view.meshVisible.append(m_viewport->isMeshVisible(i));
+    }
+    view.selectedMesh = m_viewport->selectedMesh();
+    view.viewMode = int(m_viewport->viewMode());
+    view.paintMode = int(m_strokeController->mode());
+    view.lockBrushSize = m_strokeController->lockBrushSize();
+    view.uvOverlay = m_uvOverlay->enabled;
+    return view;
+}
+
+void Viewport3DDock::slotStateChanged()
+{
+    if (m_restoring || m_viewport->model().isEmpty()) return;
+    m_stateDirty = true;
+    // Moving the camera alone shouldn't ask to save the document. The view
+    // is written once the document has unsaved changes anyway.
+    KisDocument *doc = document();
+    if (doc && doc->isModified()) m_stateTimer.start();
+}
+
+void Viewport3DDock::slotDocumentModified(bool modified)
+{
+    if (modified && m_stateDirty && !m_stateTimer.isActive()) m_stateTimer.start();
+}
+
+void Viewport3DDock::slotStoreState()
+{
+    storeState(false);
+}
+
+void Viewport3DDock::storeState(bool force)
+{
+    if (!m_canvas || m_viewport->model().isEmpty() || m_modelData.isEmpty()) return;
+    KisDocument *doc = document();
+    KisImageSP image = m_canvas->image().toStrongRef();
+    if (!doc || !image) return;
+    if (!force && !doc->isModified()) return; // stays dirty until then
+
+    // the mesh data is big: write it only once per document
+    const bool needsModel = m_modelStoredIn.data() != image.data() || !Viewport3DDocumentState::hasModel(image);
+    Viewport3DDocumentState::store(image, needsModel ? m_modelData : QByteArray(), currentView());
+    m_modelStoredIn = image;
+    m_stateDirty = false;
+}
+
+void Viewport3DDock::applyModel(const Viewport3DModel &model)
+{
+    m_viewport->setModel(model);
+    m_uvOverlay->setModel(model);
+    rebuildMeshList();
+    updateStatus();
+}
+
+void Viewport3DDock::restoreFromDocument()
+{
+    KisImageSP image = m_canvas ? m_canvas->image().toStrongRef() : KisImageSP();
+    if (!image || !Viewport3DDocumentState::hasModel(image)) {
+        // a document without a model keeps showing the current one; it is
+        // saved into it once that document is changed
+        if (!m_viewport->model().isEmpty()) m_stateDirty = true;
+        return;
+    }
+    if (m_modelStoredIn.data() == image.data() && !m_viewport->model().isEmpty()) return; // already shown
+
+    Viewport3DModel model;
+    Viewport3DDocumentState::View view;
+    if (!Viewport3DDocumentState::load(image, &model, &view)) return;
+
+    // Krita marks a document as changed when it reads extra annotations
+    // from a .kra. Opening a file must not ask to save it again, so undo
+    // that once, if nothing else happened to the document meanwhile.
+    KisDocument *doc = document();
+    if (doc && !doc->property("krita3d_restored").toBool()) {
+        doc->setProperty("krita3d_restored", true);
+        QPointer<KisDocument> d(doc);
+        QTimer::singleShot(500, this, [d]() {
+            if (d && d->isModified() && d->undoStack() && d->undoStack()->isClean()) d->setModified(false);
+        });
+    }
+
+    m_restoring = true;
+    m_modelData = Viewport3DDocumentState::serializeModel(model);
+    m_modelStoredIn = image;
+    applyModel(model);
+
+    if (view.valid) {
+        for (int i = 0; i < view.meshVisible.size() && i < model.meshes.size(); ++i) {
+            m_viewport->setMeshVisible(i, view.meshVisible[i]);
+        }
+        rebuildMeshList(); // checkboxes
+        m_viewport->setSelectedMesh(view.selectedMesh);
+        Viewport3DWidget::CameraState camera;
+        camera.target = view.target;
+        camera.yaw = view.yaw;
+        camera.pitch = view.pitch;
+        camera.distance = view.distance;
+        m_viewport->setCameraState(camera);
+
+        const int viewIndex = m_viewModeCombo->findData(view.viewMode);
+        if (viewIndex >= 0) m_viewModeCombo->setCurrentIndex(viewIndex);
+        const int paintIndex = m_paintModeCombo->findData(view.paintMode);
+        if (paintIndex >= 0) m_paintModeCombo->setCurrentIndex(paintIndex);
+        m_lockSizeButton->setChecked(view.lockBrushSize);
+        m_uvButton->setChecked(view.uvOverlay);
+    }
+    m_restoring = false;
+    m_stateDirty = false;
+    syncOverlay();
+    m_stateDirty = false;
+}
+
+void Viewport3DDock::updateStatus()
+{
+    const Viewport3DModel &model = m_viewport->model();
+    if (model.isEmpty()) {
+        m_statusLabel->setText(i18n("No model loaded"));
+        return;
+    }
+    int triangles = 0;
+    bool missingUVs = false;
+    for (const Viewport3DMesh &mesh : std::as_const(model.meshes)) {
+        triangles += mesh.vertexCount / 3;
+        missingUVs |= !mesh.hasUVs;
+    }
+    QString status = i18n("%1: %2 meshes, %3 triangles", QFileInfo(model.sourcePath).fileName(),
+                          model.meshes.size(), triangles);
+    if (missingUVs) {
+        status += i18n(" (some meshes have no UVs)");
+    }
+    m_statusLabel->setText(status);
+    m_statusLabel->setToolTip(status);
+}
+
+// ---------------------------------------------------------------------------
+// Texture export with seam padding
+// ---------------------------------------------------------------------------
+
+void Viewport3DDock::slotExportTexture()
+{
+    KisImageSP image = m_canvas ? m_canvas->image().toStrongRef() : KisImageSP();
+    if (!image) return;
+    const Viewport3DModel &model = m_viewport->model();
+    if (model.isEmpty()) {
+        QMessageBox::information(this, i18n("Export Texture"), i18n("Import a model first: the padding follows its UV layout."));
+        return;
+    }
+
+    bool ok = false;
+    const int padding = QInputDialog::getInt(this, i18n("Export Texture"),
+                                             i18n("Seam padding in pixels.\nColors are extended this far past the edges\n"
+                                                  "of the UV islands, so seams don't show in\ngame engines or Blender."),
+                                             16, 0, 512, 1, &ok);
+    if (!ok) return;
+
+    QString base = document() ? QFileInfo(document()->path()).completeBaseName() : QString();
+    if (base.isEmpty()) base = QStringLiteral("texture");
+    const QString path = QFileDialog::getSaveFileName(this, i18n("Export Texture"), base + QStringLiteral(".png"),
+                                                      i18n("PNG image (*.png);;TGA image (*.tga);;JPEG image (*.jpg *.jpeg)"));
+    if (path.isEmpty()) return;
+
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const QRect bounds = image->bounds();
+    // merged image, 8 bit sRGB
+    QImage texture = image->projection()->convertToQImage(nullptr, bounds.x(), bounds.y(), bounds.width(), bounds.height());
+
+    // pad around the islands of the meshes that are shown
+    QVector<bool> include;
+    for (int i = 0; i < model.meshes.size(); ++i) include.append(m_viewport->isMeshVisible(i));
+    const QImage coverage = TextureExport::uvCoverage(model, include, texture.size());
+    TextureExport::dilate(texture, coverage, padding);
+
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    if (suffix == QLatin1String("jpg") || suffix == QLatin1String("jpeg")) {
+        texture = texture.convertToFormat(QImage::Format_RGB32);
+    } else {
+        texture = texture.convertToFormat(QImage::Format_ARGB32);
+    }
+    const bool saved = texture.save(path, nullptr, 95);
+    QApplication::restoreOverrideCursor();
+
+    if (!saved) {
+        QMessageBox::warning(this, i18n("Export Texture"), i18n("Could not write %1", path));
+    } else if (m_canvas && m_canvas->viewManager()) {
+        m_canvas->viewManager()->showFloatingMessage(i18n("Texture exported with %1 px seam padding", padding), QIcon());
     }
 }
 
@@ -256,29 +498,19 @@ void Viewport3DDock::slotOpenModel()
         return;
     }
 
-    m_viewport->setModel(model);
-    m_uvOverlay->setModel(model);
-    rebuildMeshList();
+    model.sourcePath = path;
+    m_modelData = Viewport3DDocumentState::serializeModel(model);
+    m_modelStoredIn = KisImageWSP();
+    applyModel(model);
     syncOverlay();
-
-    int triangles = 0;
-    bool missingUVs = false;
-    for (const Viewport3DMesh &mesh : std::as_const(model.meshes)) {
-        triangles += mesh.vertexCount / 3;
-        missingUVs |= !mesh.hasUVs;
-    }
-    QString status = i18n("%1: %2 meshes, %3 triangles", QFileInfo(path).fileName(),
-                          model.meshes.size(), triangles);
-    if (missingUVs) {
-        status += i18n(" (some meshes have no UVs)");
-    }
-    m_statusLabel->setText(status);
-    m_statusLabel->setToolTip(status);
+    // importing is a change to the document: save the model with it
+    storeState(true);
 }
 
 void Viewport3DDock::slotViewModeChanged(int index)
 {
     m_viewport->setViewMode(Viewport3DWidget::ViewMode(m_viewModeCombo->itemData(index).toInt()));
+    slotStateChanged();
 }
 
 void Viewport3DDock::rebuildMeshList()
@@ -302,6 +534,7 @@ void Viewport3DDock::slotMeshItemChanged(QTreeWidgetItem *item, int column)
     if (m_updatingList || column != 0) return;
     m_viewport->setMeshVisible(item->data(0, Qt::UserRole).toInt(), item->checkState(0) == Qt::Checked);
     syncOverlay();
+    storeState(true); // hiding a mesh is an edit, like hiding a layer
 }
 
 void Viewport3DDock::slotListSelectionChanged()
@@ -322,6 +555,7 @@ void Viewport3DDock::slotViewportSelectionChanged(int index)
     }
     m_updatingList = false;
     syncOverlay();
+    storeState(true);
 }
 
 void Viewport3DDock::slotShowAll()
@@ -333,6 +567,7 @@ void Viewport3DDock::slotShowAll()
     }
     m_updatingList = false;
     syncOverlay();
+    storeState(true);
 }
 
 void Viewport3DDock::slotIsolateSelected()
@@ -347,4 +582,5 @@ void Viewport3DDock::slotIsolateSelected()
     }
     m_updatingList = false;
     syncOverlay();
+    storeState(true);
 }

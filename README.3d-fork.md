@@ -12,6 +12,9 @@ undo work as usual.
 3. Click the folder button and import a model (OBJ, FBX, glTF/GLB, DAE, PLY,
    STL and anything else Assimp reads). The model needs UVs to be painted.
 4. Paint on the model with the left mouse button or the pen.
+5. Save the document as .kra: the model, the camera, hidden meshes and the
+   docker's options are saved inside it and come back when you reopen it
+   (the original model file is no longer needed).
 
 Strokes land on the **selected mesh** only (its name is shown in the top left
 corner of the viewport). With nothing selected, all visible meshes take paint.
@@ -35,19 +38,26 @@ on empty space goes back to all meshes.
 The keys work while the cursor is over the viewport. The pen's side buttons
 act like the middle and right mouse buttons. The **?** button shows this list.
 
+**Export texture** (the export button): saves the merged image as PNG, TGA
+or JPEG with seam padding. Colors at the edges of the UV islands are extended
+outward by the number of pixels you choose (16 by default), so filtering and
+mipmaps in game engines or Blender don't pull in background color and show
+lines along the seams. Only meshes that are shown count. The document itself
+is not changed.
+
 Paint modes:
 
-- **Projection** (default): the brush paints in screen space, exactly like on
+- **UV space** (default): dabs are placed directly in the texture. Dabs
+  stretch with the UV layout and stop at seams.
+- **Projection**: the brush paints in screen space, exactly like on
   the 2D canvas, over the active layer as the camera sees it. Blending modes,
   color mixing and smudging work on the real layer content, and the stroke
   shows up on the model and on the 2D canvas while you paint. Brushes keep
   their shape on the surface and strokes cross UV seams. The camera is frozen
   while a stroke is in progress. The whole stroke is one undo step and
   respects the selection and alpha lock.
-- **UV space**: dabs are placed directly in the texture. Dabs stretch with the
-  UV layout and stop at seams.
 
-**Brush size lock** (the button next to the paint mode, on by default): the
+**Brush size lock** (projection mode, the button next to the paint mode, on by default): the
 brush size is measured in texture pixels, so a 40 px brush covers the same
 area of the model however far you zoom in or out. Turn it off to measure the
 size in screen pixels instead. The circle under the cursor shows the size.
@@ -61,7 +71,6 @@ on the 2D canvas (the selected mesh is drawn in orange).
 
 - Projection goes through 8-bit sRGB, so 16-bit and float documents lose
   some precision in painted areas.
-- The model is not saved with the document yet.
 
 ## Windows download (no compiling)
 

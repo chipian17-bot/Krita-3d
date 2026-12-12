@@ -92,7 +92,7 @@ private:
 
     QPointer<KisCanvas2> m_canvas;
     QPointer<Viewport3DWidget> m_viewport;
-    Mode m_mode {Projection};
+    Mode m_mode {UVSpace};
     bool m_lockBrushSize {true};
 
     QScopedPointer<KisPaintingInformationBuilder> m_infoBuilder;
