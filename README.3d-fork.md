@@ -34,12 +34,53 @@ on empty space goes back to all meshes.
 | F / Home | frame the model / reset the view |
 | Arrow keys, + / - | orbit in steps, zoom |
 | Numpad 1 / 3 / 7 | front / right / top view (with Ctrl: back / left / bottom) |
+| Numpad 5 | perspective / orthographic |
 
 The keys work while the cursor is over the viewport. The pen's side buttons
 act like the middle and right mouse buttons. The **?** button shows this list.
 
+### Texture sets and maps (several materials or UV layouts)
+
+Click **Texture groups** (second row of the docker) after importing a model.
+It makes one layer group per texture set at the top of the layer stack:
+meshes that share a material share a set, and a mesh without a named
+material gets its own set (the mesh list shows each mesh's set). Each set
+group holds three map groups, **Color**, **Roughness** and **Emission**,
+each starting with one layer (white, 50% gray, empty). The first time, the
+layers already in the document move into the first set's Color group. Add
+any layers, masks or blending modes inside a map group as usual.
+
+- Selecting a mesh (Ctrl+click or the mesh list) makes its set active: the
+  2D canvas then shows that set's layers with its UV layout, and the top layer
+  of the active map becomes the layer you paint on. Picking a layer in the
+  Layers docker switches the set and map to follow it.
+- Other sets, and the other maps of the active set, are hidden **on the 2D
+  canvas only** (their group opacity is set to 0%; it comes back when they are
+  active again). The 3D view always shows every set with all its maps.
+- The **map** drop-down (Color / Roughness / Emission) picks the map to paint.
+- Strokes only land on meshes of the active set (or the selected mesh).
+- Roughness is read from the map's gray value (white = rough, black = glossy);
+  emission adds its color on top of the lighting.
+
+### Symmetry
+
+**Mirror X** (the mirror button, UV space mode): every stroke is repeated on
+the other side of the model, mirrored across the center of the model on X.
+It works through UVs, so the two sides can use different parts of the
+texture. The model should be symmetric for the result to line up.
+
+### Display
+
+The display button (next to the view mode) has **Environment light** (soft
+studio light and reflections, so roughness shows), **Grid** and what the
+model shows: **Material** (all maps), **Active map only** or **Active layer
+only**. The eye button in the second row is a quick toggle between the full
+material and the layer you are painting. **Ortho** switches to an
+orthographic camera (also numpad 5).
+
 **Export texture** (the export button): saves the merged image as PNG, TGA
-or JPEG with seam padding. Colors at the edges of the UV islands are extended
+or JPEG with seam padding. With texture groups, it writes one file per set
+and map instead, named `<name>_<set>_<map>.png` (emission over black). Colors at the edges of the UV islands are extended
 outward by the number of pixels you choose (16 by default), so filtering and
 mipmaps in game engines or Blender don't pull in background color and show
 lines along the seams. Only meshes that are shown count. The document itself
@@ -68,6 +109,9 @@ selected* hides all others. The **UV** button toggles the UV layout overlay
 on the 2D canvas (the selected mesh is drawn in orange).
 
 ## Known limits
+
+- All texture sets share the document's size.
+- Symmetry works in UV space mode only.
 
 - Projection goes through 8-bit sRGB, so 16-bit and float documents lose
   some precision in painted areas.

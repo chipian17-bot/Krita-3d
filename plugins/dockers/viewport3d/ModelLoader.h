@@ -8,6 +8,7 @@
 #define VIEWPORT3D_MODEL_LOADER_H
 
 #include <QString>
+#include <QStringList>
 #include <QVector>
 #include <QVector3D>
 
@@ -23,11 +24,16 @@ struct Viewport3DMesh
     static constexpr int FloatsPerVertex = 11;
 
     QString name;
+    QString material;   ///< material name from the file, may be empty
     QVector<float> vertices;
     int vertexCount {0};
     bool hasUVs {false};
     QVector3D boundsMin;
     QVector3D boundsMax;
+
+    /// Meshes with the same key share one texture set (one layer group).
+    /// That is the material, or the mesh itself when it has no named material.
+    QString textureSetKey() const;
 };
 
 struct Viewport3DModel
@@ -38,6 +44,9 @@ struct Viewport3DModel
     QVector3D boundsMax;
 
     bool isEmpty() const { return meshes.isEmpty(); }
+
+    /// Texture set keys in mesh order, without duplicates.
+    QStringList textureSetKeys() const;
 };
 
 namespace ModelLoader

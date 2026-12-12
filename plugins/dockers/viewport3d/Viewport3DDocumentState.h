@@ -36,6 +36,13 @@ struct View {
     int paintMode {1};
     bool lockBrushSize {true};
     bool uvOverlay {true};
+    QString activeTextureSet;
+    int activeMap {0};
+    int display {0};
+    bool orthographic {false};
+    bool symmetryX {false};
+    bool environmentLight {true};
+    bool grid {true};
 };
 
 QByteArray serializeModel(const Viewport3DModel &model);

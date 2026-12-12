@@ -19,6 +19,7 @@
 #include <QWheelEvent>
 #include <QtMath>
 #include <QPainter>
+#include <cmath>
 
 #include <klocalizedstring.h>
 
@@ -76,11 +77,18 @@ in vec2 vUV;
 in vec3 vBary;
 in vec4 vLightPos;
 
-uniform sampler2D uTexture;
+uniform sampler2D uTexture;     // color map
 uniform sampler2D uShadowMap;
+uniform sampler2D uRoughTex;    // roughness in red
+uniform sampler2D uEmitTex;     // emission color
 uniform int uMode;          // 0 lit, 1 flat, 2 wireframe, 3 unlit
 uniform bool uHasTexture;
+uniform bool uHasRough;
+uniform bool uHasEmit;
 uniform bool uHasUVs;
+uniform bool uEnvLight;
+uniform bool uOrtho;
+uniform vec3 uViewDir;      // towards the camera, for orthographic views
 uniform vec3 uLightDir;     // direction towards the light
 uniform vec3 uEye;
 uniform float uShadowTexel;
@@ -111,26 +119,77 @@ float shadowFactor(vec3 n)
     return lit / 9.0;
 }
 
+// Krita image rows go top to bottom, UV v goes bottom to top.
+vec2 texCoord()
+{
+    return vec2(vUV.x, 1.0 - vUV.y);
+}
+
 vec3 albedo()
 {
     vec3 base = vec3(0.62);
     if (!uHasTexture || !uHasUVs) {
         return base;
     }
-    // Krita image rows go top to bottom, UV v goes bottom to top.
-    vec4 t = texture(uTexture, vec2(vUV.x, 1.0 - vUV.y));
+    vec4 t = texture(uTexture, texCoord());
     return mix(base, t.rgb, t.a);
 }
 
-vec3 shade(vec3 n, vec3 color, float shadow)
+float roughness()
 {
-    vec3 v = normalize(uEye - vPos);
+    if (!uHasRough || !uHasUVs) return 0.5;
+    vec4 t = texture(uRoughTex, texCoord());
+    return clamp(mix(0.5, t.r, t.a), 0.03, 1.0);
+}
+
+vec3 emission()
+{
+    if (!uHasEmit || !uHasUVs) return vec3(0.0);
+    vec4 t = texture(uEmitTex, texCoord());
+    return t.rgb * t.a;
+}
+
+// soft studio environment: warm ground, bright horizon, cool sky
+vec3 environment(vec3 d)
+{
+    float y = d.y;
+    vec3 ground = vec3(0.20, 0.18, 0.16);
+    vec3 horizon = vec3(0.62, 0.61, 0.60);
+    vec3 sky = vec3(0.55, 0.65, 0.80);
+    vec3 c = y >= 0.0 ? mix(horizon, sky, pow(y, 0.6)) : mix(horizon, ground, pow(-y, 0.4));
+    // a broad softbox up front and above
+    c += vec3(0.5) * smoothstep(0.75, 1.0, dot(d, normalize(vec3(0.3, 0.8, 0.5))));
+    return c;
+}
+
+vec3 shade(vec3 n, vec3 color, float shadow, float rough)
+{
+    vec3 v = uOrtho ? uViewDir : normalize(uEye - vPos);
     vec3 h = normalize(uLightDir + v);
-    float diffuse = max(dot(n, uLightDir), 0.0) * shadow;
-    float spec = pow(max(dot(n, h), 0.0), 48.0) * 0.12 * shadow;
-    float hemi = 0.5 + 0.5 * n.y;
-    vec3 ambient = mix(vec3(0.16, 0.15, 0.14), vec3(0.30, 0.32, 0.36), hemi);
-    return color * (ambient + diffuse * vec3(0.85)) + vec3(spec);
+    float ndl = max(dot(n, uLightDir), 0.0);
+    float ndv = max(dot(n, v), 0.0);
+    float diffuse = ndl * shadow;
+
+    // Blinn-Phong lobe from roughness, normalized so rough surfaces don't glow
+    float a = rough * rough;
+    float shininess = clamp(2.0 / (a * a) - 2.0, 1.0, 4096.0);
+    float fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+    float spec = pow(max(dot(n, h), 0.0), shininess) * (shininess + 8.0) / 25.13 * ndl * shadow;
+    vec3 specular = vec3(spec) * mix(0.04, 1.0, pow(1.0 - max(dot(h, v), 0.0), 5.0));
+
+    vec3 ambient;
+    vec3 reflection = vec3(0.0);
+    if (uEnvLight) {
+        ambient = environment(n) * 0.55;
+        vec3 r = reflect(-v, n);
+        // rough surfaces see a blurrier, dimmer environment
+        vec3 env = mix(environment(r), environment(n), rough);
+        reflection = env * fresnel * (1.0 - rough * 0.7) * 0.6;
+    } else {
+        float hemi = 0.5 + 0.5 * n.y;
+        ambient = mix(vec3(0.16, 0.15, 0.14), vec3(0.30, 0.32, 0.36), hemi);
+    }
+    return color * (ambient + diffuse * vec3(0.85)) + specular * 0.5 + reflection;
 }
 
 void main()
@@ -149,14 +208,16 @@ void main()
             float shadow = 1.0;
             if (uMode == 1) {
                 n = normalize(cross(dFdx(vPos), dFdy(vPos)));
-                if (dot(n, uEye - vPos) < 0.0) n = -n;
+                vec3 toEye = uOrtho ? uViewDir : uEye - vPos;
+                if (dot(n, toEye) < 0.0) n = -n;
             } else {
                 n = normalize(vNormal);
                 if (!gl_FrontFacing) n = -n;
                 shadow = shadowFactor(n);
             }
-            color = shade(n, base, shadow);
+            color = shade(n, base, shadow, roughness());
         }
+        color += emission();
     }
     FRAG_COLOR = vec4(color, 1.0);
 }
@@ -188,6 +249,35 @@ void main()
 {
     vUV = aUV;
     gl_Position = uViewProj * vec4(aPos, 1.0);
+}
+)";
+
+// ground grid
+const char *gridVertexSrc = R"(
+in vec3 aPos;
+in vec4 aColor;
+uniform mat4 uViewProj;
+out vec4 vColor;
+out vec3 vPos;
+void main()
+{
+    vColor = aColor;
+    vPos = aPos;
+    gl_Position = uViewProj * vec4(aPos, 1.0);
+}
+)";
+
+const char *gridFragmentSrc = R"(
+in vec4 vColor;
+in vec3 vPos;
+uniform vec3 uCenter;
+uniform float uRadius;
+DECLARE_FRAG_OUTPUT
+void main()
+{
+    float d = length(vPos.xz - uCenter.xz);
+    float fade = 1.0 - smoothstep(uRadius * 0.4, uRadius, d);
+    FRAG_COLOR = vec4(vColor.rgb, vColor.a * fade);
 }
 )";
 
@@ -247,10 +337,13 @@ uniform sampler2D uDepthTex;    // scene depth seen by the camera
 uniform vec3 uEye;
 uniform float uNear;
 uniform float uFar;
+uniform bool uOrtho;
+uniform vec3 uViewDir;
 DECLARE_FRAG_OUTPUT
 
 float linearDepth(float d)
 {
+    if (uOrtho) return uNear + d * (uFar - uNear);
     float z = d * 2.0 - 1.0;
     return 2.0 * uNear * uFar / (uFar + uNear - z * (uFar - uNear));
 }
@@ -265,14 +358,14 @@ void main()
             vec2 s = ndc.xy * 0.5 + 0.5;
             float sceneDepth = linearDepth(texture(uDepthTex, s).r);
             float fragDepth = linearDepth(ndc.z * 0.5 + 0.5);
-            if (fragDepth <= sceneDepth * 1.01 + 0.002 * (uFar - uNear) / 100.0) { // not hidden
+            if (fragDepth <= sceneDepth + abs(sceneDepth) * 0.01 + 0.002 * (uFar - uNear) / 100.0) { // not hidden
                 vec2 t = vec2(s.x, 1.0 - s.y);
                 p = texture(uStrokeTex, t);
                 // Only texels the stroke changed are written back, so the
                 // rest of the layer never gets resampled.
                 vec4 d = abs(p - texture(uRefTex, t));
                 float changed = step(0.6 / 255.0, max(max(d.r, d.g), max(d.b, d.a)));
-                vec3 v = normalize(uEye - vPos);
+                vec3 v = uOrtho ? uViewDir : normalize(uEye - vPos);
                 float facing = smoothstep(0.05, 0.3, abs(dot(normalize(vNormal), v)));
                 weight = changed * facing;
             }
@@ -318,11 +411,16 @@ Viewport3DWidget::Viewport3DWidget(QWidget *parent)
     m_mipmapTimer.setSingleShot(true);
     m_mipmapTimer.setInterval(400);
     connect(&m_mipmapTimer, &QTimer::timeout, this, [this]() {
-        if (!m_glReady || !m_texture) return;
+        if (!m_glReady) return;
         makeCurrent();
-        glBindTexture(GL_TEXTURE_2D, m_texture);
-        glGenerateMipmap(GL_TEXTURE_2D);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        for (const GpuTextureSet &set : std::as_const(m_sets)) {
+            for (const GpuTexture &t : set.maps) {
+                if (!t.tex) continue;
+                glBindTexture(GL_TEXTURE_2D, t.tex);
+                glGenerateMipmap(GL_TEXTURE_2D);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            }
+        }
         glBindTexture(GL_TEXTURE_2D, 0);
         doneCurrent();
         update();
@@ -331,6 +429,10 @@ Viewport3DWidget::Viewport3DWidget(QWidget *parent)
     m_textureTimer.setSingleShot(true);
     m_textureTimer.setInterval(30);
     connect(&m_textureTimer, SIGNAL(timeout()), SLOT(slotFlushTextureUpdates()));
+
+    // until told otherwise, every mesh shows the whole image
+    m_sets.resize(1);
+    m_sets[0].maps[ColorMap].source.imageProjection = true;
 }
 
 Viewport3DWidget::~Viewport3DWidget()
@@ -341,12 +443,15 @@ Viewport3DWidget::~Viewport3DWidget()
     if (m_glReady) {
         makeCurrent();
         releaseMeshes();
-        if (m_texture) glDeleteTextures(1, &m_texture);
+        releaseTextures();
         if (m_layerTex) glDeleteTextures(1, &m_layerTex);
         if (m_shadowTex) glDeleteTextures(1, &m_shadowTex);
         if (m_shadowFbo) glDeleteFramebuffers(1, &m_shadowFbo);
+        if (m_gridVbo) glDeleteBuffers(1, &m_gridVbo);
+        if (m_gridVao) glDeleteVertexArrays(1, &m_gridVao);
         m_bakeFbo.reset();
         m_backgroundProgram.reset();
+        m_gridProgram.reset();
         m_mainProgram.reset();
         m_depthProgram.reset();
         m_pickProgram.reset();
@@ -365,6 +470,7 @@ void Viewport3DWidget::setModel(const Viewport3DModel &model)
     m_meshVisible = QVector<bool>(m_model.meshes.size(), true);
     m_selectedMesh = -1;
     m_meshesDirty = true;
+    m_gridDirty = true;
     m_pickCacheValid = false;
     frameAll();
     if (!m_pendingTextureRect.isEmpty() && !m_textureTimer.isActive()) m_textureTimer.start();
@@ -427,7 +533,9 @@ void Viewport3DWidget::setImage(KisImageWSP image)
     }
     m_image = image;
     m_pendingTextureRect = QRect();
-    m_textureNeedsRealloc = true;
+    for (GpuTextureSet &set : m_sets) {
+        for (GpuTexture &t : set.maps) t.needsFull = true;
+    }
 
     if (m_image) {
         // the image emits these from its worker threads
@@ -436,6 +544,36 @@ void Viewport3DWidget::setImage(KisImageWSP image)
         m_pendingTextureRect = m_image->bounds();
         m_textureTimer.start();
     }
+    update();
+}
+
+void Viewport3DWidget::setTextureSets(const QVector<TextureSetSources> &sets, const QVector<int> &meshSet)
+{
+    // Keep the GL textures of sources that didn't change; the rest is
+    // uploaded in full on the next flush. Textures without a source are
+    // released there too, with the context current.
+    const int count = qMax(sets.size(), m_sets.size());
+    m_sets.resize(count);
+    for (int i = 0; i < count; ++i) {
+        for (int m = 0; m < MapCount; ++m) {
+            GpuTexture &t = m_sets[i].maps[m];
+            const TextureSource src = i < sets.size() ? sets[i].maps[m] : TextureSource();
+            if (t.source != src) {
+                t.source = src;
+                t.needsFull = true;
+            }
+        }
+    }
+    m_meshSet = meshSet;
+    if (!m_textureTimer.isActive()) m_textureTimer.start();
+    update();
+}
+
+void Viewport3DWidget::setPaintableMeshes(const QVector<bool> &paintable)
+{
+    if (m_paintableMeshes == paintable) return;
+    m_paintableMeshes = paintable;
+    m_outlineValid = false;
     update();
 }
 
@@ -455,12 +593,14 @@ void Viewport3DWidget::slotImageUpdated(const QRect &rect)
 void Viewport3DWidget::showEvent(QShowEvent *event)
 {
     QOpenGLWidget::showEvent(event);
-    if (!m_pendingTextureRect.isEmpty() && !m_textureTimer.isActive()) m_textureTimer.start();
+    if (!m_textureTimer.isActive()) m_textureTimer.start();
 }
 
 void Viewport3DWidget::slotImageSizeChanged()
 {
-    m_textureNeedsRealloc = true;
+    for (GpuTextureSet &set : m_sets) {
+        for (GpuTexture &t : set.maps) t.needsFull = true;
+    }
     if (m_image) m_pendingTextureRect = m_image->bounds();
     if (!m_textureTimer.isActive()) m_textureTimer.start();
 }
@@ -469,56 +609,78 @@ void Viewport3DWidget::slotFlushTextureUpdates()
 {
     if (!m_glReady || !textureUpdatesWanted()) return; // pending area is kept for later
     makeCurrent();
-    uploadTexture(m_pendingTextureRect);
+    uploadTextures(m_pendingTextureRect);
     doneCurrent();
     m_pendingTextureRect = QRect();
     update();
 }
 
-void Viewport3DWidget::uploadTexture(const QRect &requested)
+void Viewport3DWidget::releaseTextures()
 {
-    if (!m_image) {
-        if (m_texture) {
-            glDeleteTextures(1, &m_texture);
-            m_texture = 0;
+    for (GpuTextureSet &set : m_sets) {
+        for (GpuTexture &t : set.maps) {
+            if (t.tex) glDeleteTextures(1, &t.tex);
+            t.tex = 0;
+            t.size = QSize();
+            t.needsFull = true;
         }
-        m_textureSize = QSize();
-        return;
     }
+}
 
-    const QRect bounds = m_image->bounds();
-    if (bounds.isEmpty()) return;
+void Viewport3DWidget::uploadTextures(const QRect &requested)
+{
+    const QRect bounds = m_image ? m_image->bounds() : QRect();
+    bool uploaded = false;
 
-    QRect rect = requested & bounds;
+    for (GpuTextureSet &set : m_sets) {
+        for (GpuTexture &t : set.maps) {
+            KisPaintDeviceSP device;
+            if (m_image && t.source.imageProjection) {
+                device = m_image->projection();
+            } else if (m_image && t.source.node) {
+                KisNodeSP node = t.source.node;
+                device = node->projection();
+            }
+            if (!device || bounds.isEmpty()) {
+                if (t.tex) glDeleteTextures(1, &t.tex);
+                t.tex = 0;
+                t.size = QSize();
+                continue;
+            }
 
-    if (!m_texture || m_textureNeedsRealloc || m_textureSize != bounds.size()) {
-        if (!m_texture) glGenTextures(1, &m_texture);
-        glBindTexture(GL_TEXTURE_2D, m_texture);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, bounds.width(), bounds.height(), 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-        m_textureSize = bounds.size();
-        m_textureNeedsRealloc = false;
-        rect = bounds;
+            QRect rect = requested & bounds;
+            if (!t.tex || t.size != bounds.size()) {
+                if (!t.tex) glGenTextures(1, &t.tex);
+                glBindTexture(GL_TEXTURE_2D, t.tex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, bounds.width(), bounds.height(), 0,
+                             GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+                t.size = bounds.size();
+                t.needsFull = true;
+            }
+            if (t.needsFull) {
+                rect = bounds;
+                t.needsFull = false;
+            }
+            if (rect.isEmpty()) continue;
+
+            // convertToQImage() with a null profile gives 8 bit sRGB, non-premultiplied
+            QImage img = device->convertToQImage(nullptr, rect.x(), rect.y(), rect.width(), rect.height());
+            img = img.convertToFormat(QImage::Format_RGBA8888);
+
+            glBindTexture(GL_TEXTURE_2D, t.tex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, rect.x() - bounds.x(), rect.y() - bounds.y(),
+                            img.width(), img.height(), GL_RGBA, GL_UNSIGNED_BYTE, img.constBits());
+            // mipmaps are stale now: sample level 0 until they are rebuilt
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            uploaded = true;
+        }
     }
-
-    if (rect.isEmpty()) return;
-
-    // convertToQImage() with a null profile gives 8 bit sRGB, non-premultiplied
-    KisPaintDeviceSP projection = m_image->projection();
-    QImage img = projection->convertToQImage(nullptr, rect.x(), rect.y(), rect.width(), rect.height());
-    img = img.convertToFormat(QImage::Format_RGBA8888);
-
-    glBindTexture(GL_TEXTURE_2D, m_texture);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, rect.x() - bounds.x(), rect.y() - bounds.y(),
-                    img.width(), img.height(), GL_RGBA, GL_UNSIGNED_BYTE, img.constBits());
-    // mipmaps are stale now: sample level 0 until they are rebuilt
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    m_mipmapTimer.start();
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (uploaded) m_mipmapTimer.start();
 }
 
 // ---------------------------------------------------------------------------
@@ -563,6 +725,17 @@ bool Viewport3DWidget::buildPrograms()
     ok = build(m_pickProgram, pickVertexSrc, pickFragmentSrc) && ok;
     ok = build(m_bakeProgram, bakeVertexSrc, bakeFragmentSrc) && ok;
     ok = build(m_backgroundProgram, pickVertexSrc, backgroundFragmentSrc) && ok;
+
+    m_gridProgram.reset(new QOpenGLShaderProgram);
+    bool gridOk = m_gridProgram->addShaderFromSourceCode(QOpenGLShader::Vertex, header + gridVertexSrc);
+    gridOk = gridOk && m_gridProgram->addShaderFromSourceCode(QOpenGLShader::Fragment, header + gridFragmentSrc);
+    m_gridProgram->bindAttributeLocation("aPos", 0);
+    m_gridProgram->bindAttributeLocation("aColor", 1);
+    gridOk = gridOk && m_gridProgram->link();
+    if (!gridOk) {
+        warnKrita << "Viewport3D: grid shader build failed:" << m_gridProgram->log();
+    }
+    ok = ok && gridOk;
     return ok;
 }
 
@@ -573,11 +746,14 @@ void Viewport3DWidget::initializeGL()
         makeCurrent();
         releaseMeshes();
         if (m_projActive) endProjectionStroke();
-        if (m_texture) glDeleteTextures(1, &m_texture);
+        releaseTextures();
         if (m_layerTex) glDeleteTextures(1, &m_layerTex);
         if (m_shadowTex) glDeleteTextures(1, &m_shadowTex);
         if (m_shadowFbo) glDeleteFramebuffers(1, &m_shadowFbo);
-        m_texture = m_layerTex = m_shadowTex = m_shadowFbo = 0;
+        if (m_gridVbo) glDeleteBuffers(1, &m_gridVbo);
+        if (m_gridVao) glDeleteVertexArrays(1, &m_gridVao);
+        m_layerTex = m_shadowTex = m_shadowFbo = m_gridVbo = m_gridVao = 0;
+        m_gridDirty = true;
         m_layerTexSize = QSize();
         m_bakeFbo.reset();
         m_shadowDirty = true;
@@ -588,7 +764,13 @@ void Viewport3DWidget::initializeGL()
 
     m_glReady = buildPrograms();
     m_meshesDirty = true;
-    m_textureNeedsRealloc = true;
+    m_gridDirty = true;
+    for (GpuTextureSet &set : m_sets) {
+        for (GpuTexture &t : set.maps) {
+            t.tex = 0;
+            t.needsFull = true;
+        }
+    }
     if (m_image) {
         m_pendingTextureRect = m_image->bounds();
         m_textureTimer.start();
@@ -680,6 +862,14 @@ QMatrix4x4 Viewport3DWidget::projectionMatrix() const
 {
     QMatrix4x4 m;
     const float aspect = float(qMax(1, width())) / float(qMax(1, height()));
+    if (m_ortho) {
+        // same framing as the perspective view at the target distance
+        const float halfHeight = m_distance * qTan(qDegreesToRadians(22.5f));
+        const float halfWidth = halfHeight * aspect;
+        m.ortho(-halfWidth, halfWidth, -halfHeight, halfHeight,
+                m_distance - m_sceneRadius * 4.0f, m_distance + m_sceneRadius * 4.0f);
+        return m;
+    }
     const float nearPlane = qMax(m_distance - m_sceneRadius * 2.0f, m_distance * 0.01f);
     const float farPlane = m_distance + m_sceneRadius * 4.0f;
     m.perspective(45.0f, aspect, nearPlane, farPlane);
@@ -815,30 +1005,165 @@ void Viewport3DWidget::paintGL()
     m_mainProgram->setUniformValue("uEye", eyePosition());
     m_mainProgram->setUniformValue("uMode", int(m_viewMode));
     m_mainProgram->setUniformValue("uShadowTexel", 1.0f / ShadowMapSize);
-    m_mainProgram->setUniformValue("uHasTexture", m_texture != 0);
     m_mainProgram->setUniformValue("uTexture", 0);
     m_mainProgram->setUniformValue("uShadowMap", 1);
+    m_mainProgram->setUniformValue("uRoughTex", 2);
+    m_mainProgram->setUniformValue("uEmitTex", 3);
+    m_mainProgram->setUniformValue("uEnvLight", m_envLight);
+    m_mainProgram->setUniformValue("uOrtho", m_ortho);
+    m_mainProgram->setUniformValue("uViewDir", (eyePosition() - m_target).normalized());
 
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, m_texture);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, m_viewMode == Lit ? m_shadowTex : 0);
-    glActiveTexture(GL_TEXTURE0);
 
     for (int i = 0; i < m_gpuMeshes.size(); ++i) {
         if (!m_meshVisible[i]) continue;
+        const int setIndex = i < m_meshSet.size() ? m_meshSet[i] : 0;
+        const GpuTextureSet *set = setIndex >= 0 && setIndex < m_sets.size() ? &m_sets[setIndex] : nullptr;
+        const GLuint color = set ? set->maps[ColorMap].tex : 0;
+        const GLuint rough = set ? set->maps[RoughnessMap].tex : 0;
+        const GLuint emissive = set ? set->maps[EmissionMap].tex : 0;
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, color);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, rough);
+        glActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_2D, emissive);
+        m_mainProgram->setUniformValue("uHasTexture", color != 0);
+        m_mainProgram->setUniformValue("uHasRough", rough != 0);
+        m_mainProgram->setUniformValue("uHasEmit", emissive != 0);
         m_mainProgram->setUniformValue("uHasUVs", m_model.meshes[i].hasUVs);
         drawMesh(i);
     }
     m_mainProgram->release();
 
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    for (GLenum unit : {GL_TEXTURE3, GL_TEXTURE2, GL_TEXTURE1, GL_TEXTURE0}) {
+        glActiveTexture(unit);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
+    if (m_gridVisible) drawGrid(viewProj);
     glDisable(GL_DEPTH_TEST);
 
     paintOverlay();
+}
+
+void Viewport3DWidget::drawGrid(const QMatrix4x4 &viewProj)
+{
+    if (!m_gridProgram || !m_gridProgram->isLinked()) return;
+
+    const QVector3D center = (m_model.boundsMin + m_model.boundsMax) * 0.5f;
+    const float radius = qMax(0.0001f, (m_model.boundsMax - m_model.boundsMin).length() * 0.5f);
+    const float extent = radius * 3.0f;
+
+    if (m_gridDirty || !m_gridVbo) {
+        // a round step near a fifth of the model's size: 0.1, 0.2, 0.5, 1, 2, 5, ...
+        const float raw = radius / 5.0f;
+        const float magnitude = qPow(10.0f, qFloor(std::log10(raw)));
+        float step = magnitude;
+        for (float f : {1.0f, 2.0f, 5.0f, 10.0f}) {
+            if (magnitude * f >= raw) { step = magnitude * f; break; }
+        }
+        const float y = m_model.boundsMin.y();
+        const int lines = qMin(200, int(extent / step) + 1);
+        const float cx = qRound(center.x() / step) * step;
+        const float cz = qRound(center.z() / step) * step;
+
+        QVector<float> v;
+        auto add = [&v](const QVector3D &p, const QVector4D &c) {
+            v << p.x() << p.y() << p.z() << c.x() << c.y() << c.z() << c.w();
+        };
+        const QVector4D minor(0.55f, 0.55f, 0.55f, 0.35f);
+        const QVector4D major(0.65f, 0.65f, 0.65f, 0.55f);
+        for (int i = -lines; i <= lines; ++i) {
+            const float x = cx + i * step;
+            const float z = cz + i * step;
+            const bool xAxis = qAbs(z) < step * 0.01f; // line along X through the origin
+            const bool zAxis = qAbs(x) < step * 0.01f;
+            const QVector4D cz4 = zAxis ? QVector4D(0.25f, 0.45f, 0.95f, 0.8f) : (i % 5 == 0 ? major : minor);
+            const QVector4D cx4 = xAxis ? QVector4D(0.95f, 0.3f, 0.3f, 0.8f) : (i % 5 == 0 ? major : minor);
+            add(QVector3D(x, y, cz - lines * step), cz4);
+            add(QVector3D(x, y, cz + lines * step), cz4);
+            add(QVector3D(cx - lines * step, y, z), cx4);
+            add(QVector3D(cx + lines * step, y, z), cx4);
+        }
+        if (!m_gridVao) glGenVertexArrays(1, &m_gridVao);
+        if (!m_gridVbo) glGenBuffers(1, &m_gridVbo);
+        glBindVertexArray(m_gridVao);
+        glBindBuffer(GL_ARRAY_BUFFER, m_gridVbo);
+        glBufferData(GL_ARRAY_BUFFER, v.size() * sizeof(float), v.constData(), GL_STATIC_DRAW);
+        const int stride = 7 * sizeof(float);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(0));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindVertexArray(0);
+        m_gridVertexCount = v.size() / 7;
+        m_gridDirty = false;
+    }
+
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    m_gridProgram->bind();
+    m_gridProgram->setUniformValue("uViewProj", viewProj);
+    m_gridProgram->setUniformValue("uCenter", center);
+    m_gridProgram->setUniformValue("uRadius", extent);
+    glBindVertexArray(m_gridVao);
+    glDrawArrays(GL_LINES, 0, m_gridVertexCount);
+    glBindVertexArray(0);
+    m_gridProgram->release();
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+}
+
+void Viewport3DWidget::setPaintTargetHint(const QString &hint)
+{
+    if (m_paintTargetHint == hint) return;
+    m_paintTargetHint = hint;
+    update();
+}
+
+void Viewport3DWidget::setOrthographic(bool ortho)
+{
+    if (m_ortho == ortho || m_projActive) return;
+    m_ortho = ortho;
+    viewChanged();
+    Q_EMIT orthographicChanged(ortho);
+}
+
+void Viewport3DWidget::setEnvironmentLight(bool on)
+{
+    if (m_envLight == on) return;
+    m_envLight = on;
+    update();
+}
+
+void Viewport3DWidget::setGridVisible(bool on)
+{
+    if (m_gridVisible == on) return;
+    m_gridVisible = on;
+    update();
+}
+
+void Viewport3DWidget::setSymmetryX(bool on)
+{
+    if (m_symmetryX == on) return;
+    m_symmetryX = on;
+    m_pickCacheValid = false;
+    update();
+}
+
+QMatrix4x4 Viewport3DWidget::mirrorMatrix() const
+{
+    // mirror across the plane x = center of the model
+    const float cx = (m_model.boundsMin.x() + m_model.boundsMax.x()) * 0.5f;
+    QMatrix4x4 m;
+    m.translate(cx, 0, 0);
+    m.scale(-1, 1, 1);
+    m.translate(-cx, 0, 0);
+    return m;
 }
 
 void Viewport3DWidget::paintOverlay()
@@ -849,8 +1174,17 @@ void Viewport3DWidget::paintOverlay()
     // which mesh strokes land on
     if (m_paintingEnabled) {
         const QString name = paintTargetName();
-        const QString text = name.isEmpty() ? i18n("Painting on: all visible meshes")
-                                            : i18n("Painting on: %1", name);
+        QString text;
+        if (!name.isEmpty()) {
+            text = m_paintTargetHint.isEmpty() ? i18n("Painting on: %1", name)
+                                               : i18n("Painting on: %1 (%2)", name, m_paintTargetHint);
+        } else {
+            text = m_paintTargetHint.isEmpty() ? i18n("Painting on: all visible meshes")
+                                               : i18n("Painting on: %1", m_paintTargetHint);
+        }
+        if (m_symmetryX && m_strokeController && m_strokeController->mode() == Viewport3DStrokeController::UVSpace) {
+            text += i18n(" | Mirror X");
+        }
         QFont font = gc.font();
         font.setPointSizeF(qMax(7.0, font.pointSizeF() * 0.9));
         gc.setFont(font);
@@ -861,6 +1195,14 @@ void Viewport3DWidget::paintOverlay()
         gc.drawRoundedRect(r, 3, 3);
         gc.setPen(QColor(235, 235, 235));
         gc.drawText(r, Qt::AlignCenter, text);
+    }
+
+    if (m_ortho) {
+        QFont font = gc.font();
+        font.setPointSizeF(qMax(7.0, font.pointSizeF() * 0.85));
+        gc.setFont(font);
+        gc.setPen(QColor(220, 220, 220, 180));
+        gc.drawText(rect().adjusted(8, 0, 0, -6), Qt::AlignLeft | Qt::AlignBottom, i18n("Orthographic"));
     }
 
     // brush outline at the cursor
@@ -918,11 +1260,15 @@ void Viewport3DWidget::renderPickCache()
     m_pickProgram->bind();
     m_pickProgram->setUniformValue("uViewProj", viewProj);
 
-    QImage *targets[2] = {&m_pickIds, &m_pickUVs};
-    for (int pass = 0; pass < 2; ++pass) {
+    QImage *targets[4] = {&m_pickIds, &m_pickUVs, &m_pickMirrorIds, &m_pickMirrorUVs};
+    const int passes = m_symmetryX ? 4 : 2;
+    for (int pass = 0; pass < passes; ++pass) {
+        // passes 2 and 3 draw the model mirrored across X: the surface seen
+        // there at a pixel is the mirror of the one seen in passes 0 and 1
+        m_pickProgram->setUniformValue("uViewProj", pass < 2 ? viewProj : viewProj * mirrorMatrix());
         glClearColor(0, 0, 0, 0);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        m_pickProgram->setUniformValue("uPass", pass);
+        m_pickProgram->setUniformValue("uPass", pass % 2);
         for (int i = 0; i < m_gpuMeshes.size(); ++i) {
             if (!m_meshVisible[i]) continue;
             m_pickProgram->setUniformValue("uMeshId", float(i));
@@ -933,6 +1279,10 @@ void Viewport3DWidget::renderPickCache()
         glPixelStorei(GL_PACK_ALIGNMENT, 4);
         glReadPixels(0, 0, size.width(), size.height(), GL_RGBA, GL_UNSIGNED_BYTE, targets[pass]->bits());
     }
+    if (!m_symmetryX) {
+        m_pickMirrorIds = QImage();
+        m_pickMirrorUVs = QImage();
+    }
     m_pickProgram->release();
     fbo.release();
     glDisable(GL_DEPTH_TEST);
@@ -941,21 +1291,19 @@ void Viewport3DWidget::renderPickCache()
     m_pickCacheValid = true;
 }
 
-Viewport3DWidget::PickResult Viewport3DWidget::pick(const QPointF &widgetPos)
+namespace
 {
-    PickResult result;
-    if (!m_glReady || m_model.isEmpty() || !QRectF(rect()).contains(widgetPos)) return result;
-
-    if (!m_pickCacheValid) renderPickCache();
-
-    const qreal dpr = devicePixelRatioF();
-    const int w = m_pickIds.width();
-    const int h = m_pickIds.height();
+Viewport3DWidget::PickResult readPick(const QImage &ids, const QImage &uvs, const QPointF &widgetPos, qreal dpr)
+{
+    Viewport3DWidget::PickResult result;
+    const int w = ids.width();
+    const int h = ids.height();
+    if (w <= 0 || h <= 0 || uvs.size() != ids.size()) return result;
     const int px = qBound(0, int(widgetPos.x() * dpr), w - 1);
     const int py = qBound(0, h - 1 - int(widgetPos.y() * dpr), h - 1);
 
-    const uchar *id = m_pickIds.constScanLine(py) + px * 4;
-    const uchar *uv = m_pickUVs.constScanLine(py) + px * 4;
+    const uchar *id = ids.constScanLine(py) + px * 4;
+    const uchar *uv = uvs.constScanLine(py) + px * 4;
     const int meshId = id[0] * 256 + id[1];
     if (meshId > 0) {
         result.mesh = meshId - 1;
@@ -963,6 +1311,27 @@ Viewport3DWidget::PickResult Viewport3DWidget::pick(const QPointF &widgetPos)
         result.v = (uv[2] * 256 + uv[3]) / 65535.0f;
     }
     return result;
+}
+} // namespace
+
+Viewport3DWidget::PickResult Viewport3DWidget::pick(const QPointF &widgetPos)
+{
+    if (!m_glReady || m_model.isEmpty() || !QRectF(rect()).contains(widgetPos)) return PickResult();
+    if (!m_pickCacheValid) renderPickCache();
+    return readPick(m_pickIds, m_pickUVs, widgetPos, devicePixelRatioF());
+}
+
+Viewport3DWidget::PickResult Viewport3DWidget::mirrorPick(const QPointF &widgetPos)
+{
+    if (!m_symmetryX || !m_glReady || m_model.isEmpty() || !QRectF(rect()).contains(widgetPos)) return PickResult();
+    if (!m_pickCacheValid) renderPickCache();
+    return readPick(m_pickMirrorIds, m_pickMirrorUVs, widgetPos, devicePixelRatioF());
+}
+
+bool Viewport3DWidget::mirrorImagePosition(const QPointF &pos, QPointF *imagePos)
+{
+    const PickResult p = mirrorPick(pos);
+    return isMeshPaintable(p.mesh) && imagePosition(p, imagePos);
 }
 
 bool Viewport3DWidget::imagePosition(const PickResult &pick, QPointF *imagePos) const
@@ -984,6 +1353,7 @@ bool Viewport3DWidget::isMeshPaintable(int index) const
     if (index < 0 || index >= m_model.meshes.size() || !isMeshVisible(index) || !m_model.meshes[index].hasUVs) {
         return false;
     }
+    if (index < m_paintableMeshes.size() && !m_paintableMeshes[index]) return false;
     return m_selectedMesh < 0 || m_selectedMesh == index;
 }
 
@@ -1108,8 +1478,15 @@ bool Viewport3DWidget::beginProjectionStroke(QImage *background)
     m_strokeSize = strokeBufferSize();
     m_strokeViewProj = projectionMatrix() * viewMatrix();
     m_strokeEye = eyePosition();
-    m_strokeNear = qMax(m_distance - m_sceneRadius * 2.0f, m_distance * 0.01f);
-    m_strokeFar = m_distance + m_sceneRadius * 4.0f;
+    m_strokeOrtho = m_ortho;
+    m_strokeViewDir = (eyePosition() - m_target).normalized();
+    if (m_ortho) {
+        m_strokeNear = m_distance - m_sceneRadius * 4.0f;
+        m_strokeFar = m_distance + m_sceneRadius * 4.0f;
+    } else {
+        m_strokeNear = qMax(m_distance - m_sceneRadius * 2.0f, m_distance * 0.01f);
+        m_strokeFar = m_distance + m_sceneRadius * 4.0f;
+    }
 
     // scene depth as seen by the camera, for occlusion during the bake
     glGenTextures(1, &m_strokeDepthTex);
@@ -1338,6 +1715,8 @@ bool Viewport3DWidget::bakeProjection(const QRect &screenRect, const QSize &text
     m_bakeProgram->setUniformValue("uEye", m_strokeEye);
     m_bakeProgram->setUniformValue("uNear", m_strokeNear);
     m_bakeProgram->setUniformValue("uFar", m_strokeFar);
+    m_bakeProgram->setUniformValue("uOrtho", m_strokeOrtho);
+    m_bakeProgram->setUniformValue("uViewDir", m_strokeViewDir);
     m_bakeProgram->setUniformValue("uStrokeTex", 0);
     m_bakeProgram->setUniformValue("uDepthTex", 1);
     m_bakeProgram->setUniformValue("uRefTex", 2);
@@ -1441,8 +1820,10 @@ bool Viewport3DWidget::startStrokeAt(const QPointF &pos, QEvent *event)
 
     QPointF imagePos;
     if (!paintablePosition(pos, &imagePos)) return false;
+    QPointF mirrorPos;
+    const bool mirrored = m_symmetryX && mirrorImagePosition(pos, &mirrorPos);
     QScopedPointer<KoPointerEvent> ev(makePointerEvent(event, imagePos));
-    if (!m_strokeController->begin(ev.data(), imagePos)) return false;
+    if (!m_strokeController->begin(ev.data(), imagePos, m_symmetryX, mirrored ? &mirrorPos : nullptr)) return false;
     m_lastStrokeImagePos = imagePos;
     return true;
 }
@@ -1491,8 +1872,10 @@ void Viewport3DWidget::paintMove(const QPointF &pos, QEvent *event)
         if (jumped) m_strokeController->end();
         m_strokeOnSurface = startStrokeAt(pos, event);
     } else {
+        QPointF mirrorPos;
+        const bool mirrored = m_symmetryX && mirrorImagePosition(pos, &mirrorPos);
         QScopedPointer<KoPointerEvent> ev(makePointerEvent(event, imagePos));
-        m_strokeController->move(ev.data(), imagePos);
+        m_strokeController->move(ev.data(), imagePos, mirrored ? &mirrorPos : nullptr);
         m_lastStrokeImagePos = imagePos;
     }
 }
@@ -1513,6 +1896,7 @@ void Viewport3DWidget::paintRelease()
 //   Alt+right drag: zoom, wheel: zoom
 //   Ctrl+click: select mesh (Ctrl+click on empty space: paint all meshes)
 //   F: frame, Home: reset view, numpad 1/3/7 (+Ctrl): front/right/top (back/left/bottom),
+//   numpad 5: perspective / orthographic,
 //   arrows: orbit in steps, +/-: zoom
 // ---------------------------------------------------------------------------
 
@@ -1708,6 +2092,7 @@ bool Viewport3DWidget::handlesKey(QKeyEvent *event) const
         return true;
     case Qt::Key_1:
     case Qt::Key_3:
+    case Qt::Key_5:
     case Qt::Key_7:
         return event->modifiers() & Qt::KeypadModifier;
     default:
@@ -1772,6 +2157,7 @@ void Viewport3DWidget::keyPressEvent(QKeyEvent *event)
     case Qt::Key_1: setView(ctrl ? 180.0f : 0.0f, 0.0f); break;   // front / back
     case Qt::Key_3: setView(ctrl ? -90.0f : 90.0f, 0.0f); break;  // right / left
     case Qt::Key_7: setView(m_yaw, ctrl ? -89.0f : 89.0f); break; // top / bottom
+    case Qt::Key_5: setOrthographic(!m_ortho); break;
     default:
         QOpenGLWidget::keyPressEvent(event);
         return;

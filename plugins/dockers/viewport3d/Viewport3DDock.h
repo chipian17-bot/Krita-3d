@@ -11,6 +11,8 @@
 #include <QPointer>
 #include <QScopedPointer>
 #include <QTimer>
+#include <QHash>
+#include <QUuid>
 
 #include <KoCanvasObserverBase.h>
 #include <kis_canvas2.h>
@@ -18,6 +20,8 @@
 #include "UVOverlayDecoration.h"
 #include "Viewport3DDocumentState.h"
 
+class QAction;
+class QActionGroup;
 class QComboBox;
 class QToolButton;
 class KisDocument;
@@ -56,8 +60,27 @@ private Q_SLOTS:
     void slotStateChanged();
     void slotStoreState();
     void slotDocumentModified(bool modified);
+    void slotCreateGroups();
+    void slotMapChanged(int index);
+    void slotNodeActivated(KisNodeSP node);
+    void slotImageStructureChanged();
 
 private:
+    enum Display { DisplayMaterial = 0, DisplayActiveMap, DisplayActiveLayer };
+
+    /// Texture set keys of the model, and whether the document has groups for them.
+    QStringList setKeys() const;
+    bool hasTextureSets() const;
+    /// Re-reads the groups: viewport textures, canvas visibility, paintable meshes, overlay.
+    /// With @p activateLayer, a layer of the active set and map becomes the active layer.
+    void updateTextureSets(bool activateLayer);
+    void updateTextureSetUi();
+    void setActiveSet(const QString &key, int map, bool activateLayer);
+    void applyCanvasVisibility(KisImageSP image, const QStringList &keys);
+    void setCanvasVisible(KisNodeSP node, bool visible);
+    void setDisplay(int display);
+    QString meshKey(int mesh) const;
+
     void rebuildMeshList();
     void syncOverlay();
     void updateStatus();
@@ -88,6 +111,25 @@ private:
     bool m_restoring {false};
     QTimer m_stateTimer;
     QScopedPointer<Viewport3DStrokeController> m_strokeController;
+
+    // texture sets
+    QComboBox *m_mapCombo {nullptr};
+    QToolButton *m_groupsButton {nullptr};
+    QToolButton *m_layerViewButton {nullptr};
+    QToolButton *m_orthoButton {nullptr};
+    QToolButton *m_symmetryButton {nullptr};
+    QAction *m_envAction {nullptr};
+    QAction *m_gridAction {nullptr};
+    QActionGroup *m_displayGroup {nullptr};
+    QString m_activeKey;
+    int m_activeMap {0};
+    int m_display {DisplayMaterial};
+    bool m_switching {false};
+    bool m_updatingDisplay {false};
+    bool m_canvasVisibilityChanged {false};
+    QHash<QString, KisNodeWSP> m_lastLayer;     ///< per set and map, the layer last painted on
+    QHash<QUuid, quint8> m_savedOpacity;        ///< opacity of groups hidden on the canvas
+    QTimer m_structureTimer;
 };
 
 #endif

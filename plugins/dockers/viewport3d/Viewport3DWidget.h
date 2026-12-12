@@ -45,6 +45,23 @@ public:
     };
     Q_ENUM(ViewMode)
 
+    /// Texture maps of a texture set (one material or mesh group).
+    enum TextureMap { ColorMap = 0, RoughnessMap, EmissionMap, MapCount };
+
+    /// Where a texture map comes from: the projection of a node, or the whole image.
+    struct TextureSource {
+        KisNodeWSP node;
+        bool imageProjection {false};
+        bool isNull() const { return !node && !imageProjection; }
+        bool operator==(const TextureSource &other) const {
+            return node.data() == other.node.data() && imageProjection == other.imageProjection;
+        }
+        bool operator!=(const TextureSource &other) const { return !(*this == other); }
+    };
+    struct TextureSetSources {
+        TextureSource maps[MapCount];
+    };
+
     struct PickResult {
         int mesh {-1};
         float u {0};
@@ -66,6 +83,25 @@ public:
     const Viewport3DModel &model() const { return m_model; }
 
     void setImage(KisImageWSP image);
+
+    /// Textures of each texture set and the set every mesh uses (-1: none).
+    /// By default every mesh shows the whole image as its color.
+    void setTextureSets(const QVector<TextureSetSources> &sets, const QVector<int> &meshSet);
+    /// Meshes strokes may land on, on top of visibility and selection. Empty: all.
+    void setPaintableMeshes(const QVector<bool> &paintable);
+
+    bool isOrthographic() const { return m_ortho; }
+    void setOrthographic(bool ortho);
+    bool environmentLight() const { return m_envLight; }
+    void setEnvironmentLight(bool on);
+    bool isGridVisible() const { return m_gridVisible; }
+    void setGridVisible(bool on);
+
+    /// Mirror strokes across the model's center plane on X.
+    bool symmetryX() const { return m_symmetryX; }
+    void setSymmetryX(bool on);
+    /// The surface point mirrored across X from the one under @p widgetPos.
+    PickResult mirrorPick(const QPointF &widgetPos);
 
     CameraState cameraState() const;
     void setCameraState(const CameraState &state);
@@ -89,6 +125,8 @@ public:
     bool isMeshPaintable(int index) const;
     /// Name of the mesh strokes land on, empty when all visible meshes take paint.
     QString paintTargetName() const;
+    /// Texture set and map strokes go to, shown in the corner.
+    void setPaintTargetHint(const QString &hint);
     /// Screen (device) pixels per texture pixel on the surface under a device position, 0 if none.
     qreal devicePixelsPerTexel(const QPointF &devicePos);
 
@@ -131,6 +169,7 @@ Q_SIGNALS:
     void selectedMeshChanged(int index);
     /// The camera moved.
     void cameraChanged();
+    void orthographicChanged(bool ortho);
 
 protected:
     void initializeGL() override;
@@ -163,7 +202,11 @@ private:
     bool buildPrograms();
     void uploadMeshes();
     void releaseMeshes();
-    void uploadTexture(const QRect &rect);
+    void uploadTextures(const QRect &rect);
+    void releaseTextures();
+    void drawGrid(const QMatrix4x4 &viewProj);
+    bool mirrorImagePosition(const QPointF &pos, QPointF *imagePos);
+    QMatrix4x4 mirrorMatrix() const;
     void ensureShadowMap();
     void renderShadowMap(const QMatrix4x4 &lightMatrix);
     void drawMesh(int index);
@@ -212,6 +255,7 @@ private:
     QScopedPointer<QOpenGLShaderProgram> m_pickProgram;
     QScopedPointer<QOpenGLShaderProgram> m_bakeProgram;
     QScopedPointer<QOpenGLShaderProgram> m_backgroundProgram;
+    QScopedPointer<QOpenGLShaderProgram> m_gridProgram;
     bool m_glReady {false};
 
     // shadow map
@@ -220,12 +264,21 @@ private:
     bool m_shadowDirty {true};
     static constexpr int ShadowMapSize = 2048;
 
-    // document texture
+    // document textures, per texture set and map
+    struct GpuTexture {
+        TextureSource source;
+        GLuint tex {0};
+        QSize size;
+        bool needsFull {true};
+    };
+    struct GpuTextureSet {
+        GpuTexture maps[MapCount];
+    };
     KisImageWSP m_image;
-    GLuint m_texture {0};
-    QSize m_textureSize;
+    QVector<GpuTextureSet> m_sets;
+    QVector<int> m_meshSet;
+    QVector<bool> m_paintableMeshes;
     QRect m_pendingTextureRect;
-    bool m_textureNeedsRealloc {false};
     QTimer m_textureTimer;
     QTimer m_mipmapTimer;
 
@@ -239,6 +292,17 @@ private:
     float m_pitch {20.0f};
     float m_distance {3.0f};
     float m_sceneRadius {1.0f};
+    bool m_ortho {false};
+
+    // display
+    bool m_envLight {true};
+    bool m_gridVisible {true};
+    GLuint m_gridVao {0};
+    GLuint m_gridVbo {0};
+    int m_gridVertexCount {0};
+    bool m_gridDirty {true};
+    bool m_symmetryX {false};
+    QString m_paintTargetHint;
 
     // interaction
     enum class Drag { None, Orbit, Pan, Zoom, Click, Paint };
@@ -255,11 +319,15 @@ private:
     bool m_pickCacheValid {false};
     QImage m_pickIds;
     QImage m_pickUVs;
+    QImage m_pickMirrorIds;  ///< mirrored geometry, when symmetry is on
+    QImage m_pickMirrorUVs;
 
     Viewport3DStrokeController *m_strokeController {nullptr};
     bool m_paintingEnabled {true};
     bool m_strokeOnSurface {false};
     QPointF m_lastStrokeImagePos;
+    QPointF m_lastMirrorImagePos;
+    bool m_lastMirrorValid {false};
     bool m_tabletDown {false};
 
     // projection stroke
@@ -274,6 +342,8 @@ private:
     QVector3D m_strokeEye;
     float m_strokeNear {0.1f};
     float m_strokeFar {100.0f};
+    bool m_strokeOrtho {false};
+    QVector3D m_strokeViewDir;
 };
 
 #endif

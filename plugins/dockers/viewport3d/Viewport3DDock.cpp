@@ -9,10 +9,14 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QFileDialog>
+#include <QDir>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
+#include <QActionGroup>
+#include <QMenu>
+#include <QPainter>
 #include <QLabel>
 #include <QMessageBox>
 #include <QSplitter>
@@ -29,9 +33,13 @@
 #include <kundo2stack.h>
 #include <KisViewManager.h>
 #include <KisView.h>
+#include <kis_node_manager.h>
+#include <kis_layer.h>
+#include <kis_group_layer.h>
 
 #include "ModelLoader.h"
 #include "TextureExport.h"
+#include "Viewport3DTextureSets.h"
 #include "Viewport3DStrokeController.h"
 #include "Viewport3DWidget.h"
 
@@ -45,7 +53,7 @@ Viewport3DDock::Viewport3DDock()
     layout->setContentsMargins(2, 2, 2, 2);
     layout->setSpacing(2);
 
-    // toolbar
+    // toolbar, first row: model and view
     QHBoxLayout *bar = new QHBoxLayout;
     bar->setSpacing(2);
 
@@ -65,6 +73,83 @@ Viewport3DDock::Viewport3DDock()
     connect(m_viewModeCombo, SIGNAL(currentIndexChanged(int)), SLOT(slotViewModeChanged(int)));
     bar->addWidget(m_viewModeCombo);
 
+    // display options
+    QToolButton *displayButton = new QToolButton(page);
+    displayButton->setIcon(KisIconUtils::loadIcon("configure"));
+    displayButton->setToolTip(i18n("Display options"));
+    displayButton->setPopupMode(QToolButton::InstantPopup);
+    displayButton->setAutoRaise(true);
+    QMenu *displayMenu = new QMenu(displayButton);
+    m_envAction = displayMenu->addAction(i18n("Environment light"));
+    m_envAction->setCheckable(true);
+    m_envAction->setChecked(true);
+    m_envAction->setToolTip(i18n("Soft studio lighting and reflections, so roughness shows"));
+    connect(m_envAction, &QAction::toggled, this, [this](bool on) {
+        m_viewport->setEnvironmentLight(on);
+        slotStateChanged();
+    });
+    m_gridAction = displayMenu->addAction(i18n("Grid"));
+    m_gridAction->setCheckable(true);
+    m_gridAction->setChecked(true);
+    connect(m_gridAction, &QAction::toggled, this, [this](bool on) {
+        m_viewport->setGridVisible(on);
+        slotStateChanged();
+    });
+    displayMenu->addSeparator();
+    displayMenu->addSection(i18n("Show on the model"));
+    m_displayGroup = new QActionGroup(displayMenu);
+    const QStringList displayNames = {i18n("Material (all maps)"), i18n("Active map only"), i18n("Active layer only")};
+    for (int i = 0; i < displayNames.size(); ++i) {
+        QAction *action = displayMenu->addAction(displayNames[i]);
+        action->setCheckable(true);
+        action->setChecked(i == 0);
+        action->setData(i);
+        m_displayGroup->addAction(action);
+    }
+    connect(m_displayGroup, &QActionGroup::triggered, this, [this](QAction *action) { setDisplay(action->data().toInt()); });
+    displayButton->setMenu(displayMenu);
+    bar->addWidget(displayButton);
+
+    m_orthoButton = new QToolButton(page);
+    m_orthoButton->setText(i18nc("orthographic view, keep short", "Ortho"));
+    m_orthoButton->setToolTip(i18n("Orthographic view, no perspective (numpad 5)"));
+    m_orthoButton->setCheckable(true);
+    m_orthoButton->setAutoRaise(true);
+    bar->addWidget(m_orthoButton);
+
+    QToolButton *frameButton = new QToolButton(page);
+    frameButton->setIcon(KisIconUtils::loadIcon("zoom-fit"));
+    frameButton->setToolTip(i18n("Frame model (F)"));
+    frameButton->setAutoRaise(true);
+    bar->addWidget(frameButton);
+
+    QToolButton *helpButton = new QToolButton(page);
+    helpButton->setText(QStringLiteral("?"));
+    helpButton->setAutoRaise(true);
+    helpButton->setToolTip(i18n("<p><b>Left drag / pen:</b> paint on the selected mesh (all meshes of the active texture set if none is selected)<br/>"
+                                "<b>Space + drag:</b> orbit &nbsp; <b>Shift+Space + drag:</b> pan &nbsp; <b>Ctrl+Space + drag:</b> zoom<br/>"
+                                "<b>Middle drag</b> or <b>Alt + left drag:</b> orbit<br/>"
+                                "<b>Right drag, Shift + middle drag</b> or <b>Alt + middle drag:</b> pan<br/>"
+                                "<b>Alt + right drag</b> or <b>wheel:</b> zoom<br/>"
+                                "<b>Ctrl+click:</b> select mesh (on empty space: deselect)<br/>"
+                                "<b>F:</b> frame &nbsp; <b>Home:</b> reset view &nbsp; <b>Arrows:</b> orbit &nbsp; <b>+/-:</b> zoom<br/>"
+                                "<b>Numpad 1 / 3 / 7:</b> front / right / top (with Ctrl: back / left / bottom)<br/>"
+                                "<b>Numpad 5:</b> perspective / orthographic</p>"));
+    connect(helpButton, &QToolButton::clicked, this, [helpButton]() {
+        QToolTip::showText(helpButton->mapToGlobal(QPoint(0, helpButton->height())), helpButton->toolTip(), helpButton);
+    });
+    bar->addWidget(helpButton);
+
+    m_statusLabel = new QLabel(page);
+    m_statusLabel->setTextFormat(Qt::PlainText);
+    m_statusLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    bar->addWidget(m_statusLabel, 1);
+    layout->addLayout(bar);
+
+    // second row: painting
+    QHBoxLayout *paintBar = new QHBoxLayout;
+    paintBar->setSpacing(2);
+
     QToolButton *paintButton = new QToolButton(page);
     paintButton->setIcon(KisIconUtils::loadIcon("krita_tool_freehand"));
     paintButton->setToolTip(i18n("Paint on the model with the current brush and layer"));
@@ -72,7 +157,7 @@ Viewport3DDock::Viewport3DDock()
     paintButton->setChecked(true);
     paintButton->setAutoRaise(true);
     connect(paintButton, SIGNAL(toggled(bool)), SLOT(slotPaintToggled(bool)));
-    bar->addWidget(paintButton);
+    paintBar->addWidget(paintButton);
 
     QComboBox *paintModeCombo = new QComboBox(page);
     m_paintModeCombo = paintModeCombo;
@@ -80,7 +165,7 @@ Viewport3DDock::Viewport3DDock()
     paintModeCombo->addItem(i18n("Projection"), int(Viewport3DStrokeController::Projection));
     paintModeCombo->setToolTip(i18n("UV space: dabs are placed directly in the texture. "
                                      "Projection: brushes keep their on-screen shape and cross UV seams."));
-    bar->addWidget(paintModeCombo);
+    paintBar->addWidget(paintModeCombo);
 
     QToolButton *lockSizeButton = new QToolButton(page);
     m_lockSizeButton = lockSizeButton;
@@ -97,7 +182,7 @@ Viewport3DDock::Viewport3DDock()
         m_viewport->update();
         slotStateChanged();
     });
-    bar->addWidget(lockSizeButton);
+    paintBar->addWidget(lockSizeButton);
 
     connect(paintModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             [this, paintModeCombo, lockSizeButton](int index) {
@@ -105,9 +190,41 @@ Viewport3DDock::Viewport3DDock()
         m_strokeController->setMode(mode);
         // UV space strokes are always sized in texture pixels
         lockSizeButton->setEnabled(mode == Viewport3DStrokeController::Projection);
+        m_symmetryButton->setEnabled(mode == Viewport3DStrokeController::UVSpace);
         m_viewport->update();
         slotStateChanged();
     });
+
+    m_symmetryButton = new QToolButton(page);
+    m_symmetryButton->setIcon(KisIconUtils::loadIcon("symmetry-horizontal"));
+    m_symmetryButton->setText(i18nc("mirror painting across X, keep short", "Mirror X"));
+    m_symmetryButton->setToolTip(i18n("Mirror strokes across the model's center on X (UV space mode)"));
+    m_symmetryButton->setCheckable(true);
+    m_symmetryButton->setAutoRaise(true);
+    connect(m_symmetryButton, &QToolButton::toggled, this, [this](bool on) {
+        m_viewport->setSymmetryX(on);
+        slotStateChanged();
+    });
+    paintBar->addWidget(m_symmetryButton);
+
+    m_mapCombo = new QComboBox(page);
+    for (int m = 0; m < Viewport3DTextureSets::MapCount; ++m) {
+        m_mapCombo->addItem(Viewport3DTextureSets::mapDisplayName(m), m);
+    }
+    m_mapCombo->setToolTip(i18n("Texture map to paint: shows its layers on the 2D canvas and makes its top layer active"));
+    connect(m_mapCombo, SIGNAL(activated(int)), SLOT(slotMapChanged(int)));
+    paintBar->addWidget(m_mapCombo);
+
+    m_layerViewButton = new QToolButton(page);
+    m_layerViewButton->setIcon(KisIconUtils::loadIcon("visible"));
+    m_layerViewButton->setToolTip(i18n("Show only the layer being painted on the model (quick toggle with the full texture)"));
+    m_layerViewButton->setCheckable(true);
+    m_layerViewButton->setAutoRaise(true);
+    connect(m_layerViewButton, &QToolButton::toggled, this, [this](bool on) {
+        if (m_updatingDisplay) return;
+        setDisplay(on ? DisplayActiveLayer : DisplayMaterial);
+    });
+    paintBar->addWidget(m_layerViewButton);
 
     QToolButton *uvButton = new QToolButton(page);
     m_uvButton = uvButton;
@@ -117,42 +234,27 @@ Viewport3DDock::Viewport3DDock()
     uvButton->setChecked(true);
     uvButton->setAutoRaise(true);
     connect(uvButton, SIGNAL(toggled(bool)), SLOT(slotUVOverlayToggled(bool)));
-    bar->addWidget(uvButton);
+    paintBar->addWidget(uvButton);
 
     QToolButton *exportButton = new QToolButton(page);
     exportButton->setIcon(KisIconUtils::loadIcon("document-export"));
-    exportButton->setToolTip(i18n("Export the texture with seam padding, for game engines and Blender"));
+    exportButton->setToolTip(i18n("Export the textures with seam padding, for game engines and Blender"));
     exportButton->setAutoRaise(true);
     connect(exportButton, SIGNAL(clicked()), SLOT(slotExportTexture()));
-    bar->addWidget(exportButton);
+    paintBar->addWidget(exportButton);
 
-    QToolButton *frameButton = new QToolButton(page);
-    frameButton->setIcon(KisIconUtils::loadIcon("zoom-fit"));
-    frameButton->setToolTip(i18n("Frame model (F)"));
-    frameButton->setAutoRaise(true);
-    bar->addWidget(frameButton);
-
-    QToolButton *helpButton = new QToolButton(page);
-    helpButton->setText(QStringLiteral("?"));
-    helpButton->setAutoRaise(true);
-    helpButton->setToolTip(i18n("<p><b>Left drag / pen:</b> paint on the selected mesh (all visible meshes if none is selected)<br/>"
-                                "<b>Space + drag:</b> orbit &nbsp; <b>Shift+Space + drag:</b> pan &nbsp; <b>Ctrl+Space + drag:</b> zoom<br/>"
-                                "<b>Middle drag</b> or <b>Alt + left drag:</b> orbit<br/>"
-                                "<b>Right drag, Shift + middle drag</b> or <b>Alt + middle drag:</b> pan<br/>"
-                                "<b>Alt + right drag</b> or <b>wheel:</b> zoom<br/>"
-                                "<b>Ctrl+click:</b> select mesh (on empty space: deselect)<br/>"
-                                "<b>F:</b> frame &nbsp; <b>Home:</b> reset view &nbsp; <b>Arrows:</b> orbit &nbsp; <b>+/-:</b> zoom<br/>"
-                                "<b>Numpad 1 / 3 / 7:</b> front / right / top (with Ctrl: back / left / bottom)</p>"));
-    connect(helpButton, &QToolButton::clicked, this, [helpButton]() {
-        QToolTip::showText(helpButton->mapToGlobal(QPoint(0, helpButton->height())), helpButton->toolTip(), helpButton);
-    });
-    bar->addWidget(helpButton);
-
-    m_statusLabel = new QLabel(page);
-    m_statusLabel->setTextFormat(Qt::PlainText);
-    m_statusLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    bar->addWidget(m_statusLabel, 1);
-    layout->addLayout(bar);
+    m_groupsButton = new QToolButton(page);
+    m_groupsButton->setIcon(KisIconUtils::loadIcon("groupLayer"));
+    m_groupsButton->setText(i18n("Texture groups"));
+    m_groupsButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_groupsButton->setToolTip(i18n("Create a layer group per material (or per mesh without a material), "
+                                    "each with Color, Roughness and Emission groups. "
+                                    "Only the active mesh's group shows on the 2D canvas."));
+    m_groupsButton->setAutoRaise(true);
+    connect(m_groupsButton, SIGNAL(clicked()), SLOT(slotCreateGroups()));
+    paintBar->addWidget(m_groupsButton);
+    paintBar->addStretch(1);
+    layout->addLayout(paintBar);
 
     // viewport + mesh list
     QSplitter *splitter = new QSplitter(Qt::Vertical, page);
@@ -162,6 +264,11 @@ Viewport3DDock::Viewport3DDock()
     m_strokeController->setViewport(m_viewport);
     m_viewport->setPaintingEnabled(true);
     connect(frameButton, SIGNAL(clicked()), m_viewport, SLOT(frameAll()));
+    connect(m_orthoButton, &QToolButton::toggled, m_viewport, &Viewport3DWidget::setOrthographic);
+    connect(m_viewport, &Viewport3DWidget::orthographicChanged, this, [this](bool ortho) {
+        m_orthoButton->setChecked(ortho);
+        slotStateChanged();
+    });
     connect(m_viewport, SIGNAL(selectedMeshChanged(int)), SLOT(slotViewportSelectionChanged(int)));
     connect(m_viewport, SIGNAL(cameraChanged()), SLOT(slotStateChanged()));
 
@@ -176,7 +283,7 @@ Viewport3DDock::Viewport3DDock()
     listLayout->setSpacing(2);
 
     m_meshList = new QTreeWidget(listPage);
-    m_meshList->setHeaderLabels({i18n("Meshes")});
+    m_meshList->setHeaderLabels({i18n("Meshes"), i18n("Texture set")});
     m_meshList->setRootIsDecorated(false);
     m_meshList->setSelectionMode(QAbstractItemView::SingleSelection);
     m_meshList->setToolTip(i18n("Check to show, uncheck to hide. Click to select."));
@@ -208,6 +315,11 @@ Viewport3DDock::Viewport3DDock()
 
     setWidget(page);
     m_statusLabel->setText(i18n("No model loaded"));
+
+    m_structureTimer.setSingleShot(true);
+    m_structureTimer.setInterval(100);
+    connect(&m_structureTimer, &QTimer::timeout, this, [this]() { updateTextureSets(false); });
+    updateTextureSetUi();
 }
 
 Viewport3DDock::~Viewport3DDock()
@@ -225,9 +337,24 @@ void Viewport3DDock::setCanvas(KoCanvasBase *canvas)
     if (m_stateDirty) storeState(false);
     if (KisDocument *doc = document()) doc->disconnect(this);
 
+    if (m_canvas && m_canvas->image()) m_canvas->image()->disconnect(this);
     m_canvas = dynamic_cast<KisCanvas2*>(canvas);
     m_strokeController->setCanvas(m_canvas);
     m_viewport->setImage(m_canvas ? m_canvas->image() : KisImageWSP());
+    m_lastLayer.clear();
+
+    if (m_canvas && m_canvas->viewManager() && m_canvas->viewManager()->nodeManager()) {
+        connect(m_canvas->viewManager()->nodeManager(), SIGNAL(sigNodeActivated(KisNodeSP)),
+                this, SLOT(slotNodeActivated(KisNodeSP)), Qt::UniqueConnection);
+    }
+    if (m_canvas && m_canvas->image()) {
+        // layers added, removed, moved or renamed: the texture sets may have changed
+        KisImage *image = m_canvas->image().data();
+        connect(image, SIGNAL(sigLayersChangedAsync()), SLOT(slotImageStructureChanged()), Qt::QueuedConnection);
+        connect(image, SIGNAL(sigNodeAddedAsync(KisNodeSP,KisNodeAdditionFlags)), SLOT(slotImageStructureChanged()), Qt::QueuedConnection);
+        connect(image, SIGNAL(sigRemoveNodeAsync(KisNodeSP)), SLOT(slotImageStructureChanged()), Qt::QueuedConnection);
+        connect(image, SIGNAL(sigNodeChanged(KisNodeSP)), SLOT(slotImageStructureChanged()), Qt::QueuedConnection);
+    }
 
     if (m_canvas && !m_canvas->decoration(UVOverlayDecoration::Id)) {
         m_canvas->addDecoration(new UVOverlayDecoration(m_canvas->imageView(), m_uvOverlay));
@@ -236,13 +363,14 @@ void Viewport3DDock::setCanvas(KoCanvasBase *canvas)
         connect(doc, SIGNAL(modified(bool)), this, SLOT(slotDocumentModified(bool)));
     }
     restoreFromDocument();
-    syncOverlay();
+    updateTextureSets(false);
 }
 
 void Viewport3DDock::unsetCanvas()
 {
     if (m_stateDirty) storeState(false);
     if (KisDocument *doc = document()) doc->disconnect(this);
+    if (m_canvas && m_canvas->image()) m_canvas->image()->disconnect(this);
     m_canvas = nullptr;
     m_strokeController->setCanvas(nullptr);
     m_viewport->setImage(KisImageWSP());
@@ -252,8 +380,10 @@ void Viewport3DDock::syncOverlay()
 {
     const int count = m_viewport->model().meshes.size();
     m_uvOverlay->meshVisible.resize(count);
+    const bool sets = hasTextureSets();
     for (int i = 0; i < count; ++i) {
-        m_uvOverlay->meshVisible[i] = m_viewport->isMeshVisible(i);
+        // with texture sets, the canvas shows the active set only
+        m_uvOverlay->meshVisible[i] = m_viewport->isMeshVisible(i) && (!sets || meshKey(i) == m_activeKey);
     }
     m_uvOverlay->selectedMesh = m_viewport->selectedMesh();
     m_uvOverlay->generation++;
@@ -289,6 +419,13 @@ Viewport3DDocumentState::View Viewport3DDock::currentView() const
     view.paintMode = int(m_strokeController->mode());
     view.lockBrushSize = m_strokeController->lockBrushSize();
     view.uvOverlay = m_uvOverlay->enabled;
+    view.activeTextureSet = m_activeKey;
+    view.activeMap = m_activeMap;
+    view.display = m_display;
+    view.orthographic = m_viewport->isOrthographic();
+    view.symmetryX = m_viewport->symmetryX();
+    view.environmentLight = m_viewport->environmentLight();
+    view.grid = m_viewport->isGridVisible();
     return view;
 }
 
@@ -333,6 +470,7 @@ void Viewport3DDock::applyModel(const Viewport3DModel &model)
     m_uvOverlay->setModel(model);
     rebuildMeshList();
     updateStatus();
+    updateTextureSets(false);
 }
 
 void Viewport3DDock::restoreFromDocument()
@@ -386,10 +524,17 @@ void Viewport3DDock::restoreFromDocument()
         if (paintIndex >= 0) m_paintModeCombo->setCurrentIndex(paintIndex);
         m_lockSizeButton->setChecked(view.lockBrushSize);
         m_uvButton->setChecked(view.uvOverlay);
+        m_orthoButton->setChecked(view.orthographic);
+        m_symmetryButton->setChecked(view.symmetryX);
+        m_envAction->setChecked(view.environmentLight);
+        m_gridAction->setChecked(view.grid);
+        m_activeKey = view.activeTextureSet;
+        m_activeMap = qBound(0, view.activeMap, int(Viewport3DTextureSets::MapCount) - 1);
+        setDisplay(view.display);
     }
     m_restoring = false;
     m_stateDirty = false;
-    syncOverlay();
+    updateTextureSets(false);
     m_stateDirty = false;
 }
 
@@ -444,28 +589,75 @@ void Viewport3DDock::slotExportTexture()
 
     QApplication::setOverrideCursor(Qt::WaitCursor);
     const QRect bounds = image->bounds();
-    // merged image, 8 bit sRGB
-    QImage texture = image->projection()->convertToQImage(nullptr, bounds.x(), bounds.y(), bounds.width(), bounds.height());
+    const QFileInfo target(path);
+    const QString suffix = target.suffix().toLower();
+    const bool jpeg = suffix == QLatin1String("jpg") || suffix == QLatin1String("jpeg");
 
-    // pad around the islands of the meshes that are shown
-    QVector<bool> include;
-    for (int i = 0; i < model.meshes.size(); ++i) include.append(m_viewport->isMeshVisible(i));
-    const QImage coverage = TextureExport::uvCoverage(model, include, texture.size());
-    TextureExport::dilate(texture, coverage, padding);
-
-    const QString suffix = QFileInfo(path).suffix().toLower();
-    if (suffix == QLatin1String("jpg") || suffix == QLatin1String("jpeg")) {
-        texture = texture.convertToFormat(QImage::Format_RGB32);
+    struct Job {
+        KisPaintDeviceSP device;
+        QVector<bool> include;
+        QString path;
+        bool overBlack {false}; ///< emission: unpainted areas emit nothing
+    };
+    QVector<Job> jobs;
+    const QStringList keys = setKeys();
+    if (hasTextureSets()) {
+        // one file per texture set and map: <name>_<set>_<map>.<ext>
+        using namespace Viewport3DTextureSets;
+        for (const QString &key : keys) {
+            KisNodeSP set = findSetGroup(image, key);
+            if (!set) continue;
+            QVector<bool> include;
+            for (int i = 0; i < model.meshes.size(); ++i) {
+                include.append(m_viewport->isMeshVisible(i) && model.meshes[i].textureSetKey() == key);
+            }
+            for (int m = 0; m < MapCount; ++m) {
+                KisNodeSP group = findMapGroup(set, m);
+                if (!group) continue;
+                Job job;
+                job.device = group->projection();
+                job.include = include;
+                job.overBlack = m == Emission;
+                job.path = target.dir().filePath(QStringLiteral("%1_%2_%3.%4").arg(target.completeBaseName(),
+                                                 fileNamePart(key), mapGroupName(m), target.suffix()));
+                jobs.append(job);
+            }
+        }
     } else {
-        texture = texture.convertToFormat(QImage::Format_ARGB32);
+        // merged image
+        Job job;
+        job.device = image->projection();
+        for (int i = 0; i < model.meshes.size(); ++i) job.include.append(m_viewport->isMeshVisible(i));
+        job.path = path;
+        jobs.append(job);
     }
-    const bool saved = texture.save(path, nullptr, 95);
+
+    QStringList failed;
+    for (const Job &job : jobs) {
+        // 8 bit sRGB
+        QImage texture = job.device->convertToQImage(nullptr, bounds.x(), bounds.y(), bounds.width(), bounds.height());
+        // pad around the islands of the meshes that are shown
+        const QImage coverage = TextureExport::uvCoverage(model, job.include, texture.size());
+        TextureExport::dilate(texture, coverage, padding);
+        if (job.overBlack) {
+            QImage flat(texture.size(), QImage::Format_RGB32);
+            flat.fill(Qt::black);
+            QPainter gc(&flat);
+            gc.drawImage(0, 0, texture);
+            gc.end();
+            texture = flat;
+        }
+        texture = texture.convertToFormat(jpeg ? QImage::Format_RGB32 : QImage::Format_ARGB32);
+        if (!texture.save(job.path, nullptr, jpeg ? 95 : -1)) failed.append(job.path);
+    }
     QApplication::restoreOverrideCursor();
 
-    if (!saved) {
-        QMessageBox::warning(this, i18n("Export Texture"), i18n("Could not write %1", path));
+    if (!failed.isEmpty()) {
+        QMessageBox::warning(this, i18n("Export Texture"), i18n("Could not write %1", failed.join(QStringLiteral(", "))));
     } else if (m_canvas && m_canvas->viewManager()) {
-        m_canvas->viewManager()->showFloatingMessage(i18n("Texture exported with %1 px seam padding", padding), QIcon());
+        m_canvas->viewManager()->showFloatingMessage(
+            i18np("Texture exported with %2 px seam padding", "%1 textures exported with %2 px seam padding",
+                  jobs.size(), padding), QIcon());
     }
 }
 
@@ -522,6 +714,7 @@ void Viewport3DDock::rebuildMeshList()
         const Viewport3DMesh &mesh = model.meshes[i];
         QTreeWidgetItem *item = new QTreeWidgetItem(m_meshList);
         item->setText(0, mesh.hasUVs ? mesh.name : i18n("%1 (no UVs)", mesh.name));
+        item->setText(1, mesh.textureSetKey());
         item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
         item->setCheckState(0, m_viewport->isMeshVisible(i) ? Qt::Checked : Qt::Unchecked);
         item->setData(0, Qt::UserRole, i);
@@ -554,7 +747,12 @@ void Viewport3DDock::slotViewportSelectionChanged(int index)
         m_meshList->scrollToItem(item);
     }
     m_updatingList = false;
-    syncOverlay();
+    if (!m_switching && index >= 0 && hasTextureSets() && meshKey(index) != m_activeKey) {
+        // painting goes to the selected mesh's texture set
+        setActiveSet(meshKey(index), m_activeMap, true);
+    } else {
+        syncOverlay();
+    }
     storeState(true);
 }
 
@@ -583,4 +781,249 @@ void Viewport3DDock::slotIsolateSelected()
     m_updatingList = false;
     syncOverlay();
     storeState(true);
+}
+
+// ---------------------------------------------------------------------------
+// Texture sets: a layer group per material, with a group per texture map
+// ---------------------------------------------------------------------------
+
+QString Viewport3DDock::meshKey(int mesh) const
+{
+    const Viewport3DModel &model = m_viewport->model();
+    return mesh >= 0 && mesh < model.meshes.size() ? model.meshes[mesh].textureSetKey() : QString();
+}
+
+QStringList Viewport3DDock::setKeys() const
+{
+    // meshes without UVs can't show a texture, they get no set
+    QStringList keys;
+    for (const Viewport3DMesh &mesh : m_viewport->model().meshes) {
+        const QString key = mesh.textureSetKey();
+        if (mesh.hasUVs && !keys.contains(key)) keys.append(key);
+    }
+    return keys;
+}
+
+bool Viewport3DDock::hasTextureSets() const
+{
+    KisImageSP image = m_canvas ? m_canvas->image().toStrongRef() : KisImageSP();
+    return image && !m_viewport->model().isEmpty() && Viewport3DTextureSets::hasAnySetGroup(image, setKeys());
+}
+
+void Viewport3DDock::slotCreateGroups()
+{
+    KisImageSP image = m_canvas ? m_canvas->image().toStrongRef() : KisImageSP();
+    if (!image || !m_canvas->viewManager()) return;
+    if (m_viewport->model().isEmpty()) {
+        QMessageBox::information(this, i18n("Texture Groups"), i18n("Import a model first: the groups follow its materials."));
+        return;
+    }
+    const QStringList keys = setKeys();
+    if (!Viewport3DTextureSets::createGroups(m_canvas->viewManager(), image, keys)) {
+        m_canvas->viewManager()->showFloatingMessage(i18n("Every texture set already has its layer groups"), QIcon());
+        return;
+    }
+    image->waitForDone();
+    if (m_activeKey.isEmpty() || !keys.contains(m_activeKey)) {
+        const int selected = m_viewport->selectedMesh();
+        m_activeKey = selected >= 0 ? meshKey(selected) : keys.first();
+    }
+    updateTextureSets(true);
+    storeState(true);
+    m_canvas->viewManager()->showFloatingMessage(
+        i18np("Created texture groups for 1 texture set", "Created texture groups for %1 texture sets", keys.size()),
+        QIcon());
+}
+
+void Viewport3DDock::slotMapChanged(int index)
+{
+    setActiveSet(m_activeKey, m_mapCombo->itemData(index).toInt(), true);
+}
+
+void Viewport3DDock::slotNodeActivated(KisNodeSP node)
+{
+    if (m_switching || !node || m_viewport->model().isEmpty()) return;
+    QString key;
+    int map = 0;
+    if (Viewport3DTextureSets::locate(node, setKeys(), &key, &map)) {
+        m_lastLayer.insert(key + QLatin1Char('/') + QString::number(map), node);
+        if (key != m_activeKey || map != m_activeMap) {
+            // picked a layer of another set or map in the Layers docker: follow it
+            const int selected = m_viewport->selectedMesh();
+            if (selected >= 0 && meshKey(selected) != key) {
+                m_switching = true;
+                m_viewport->setSelectedMesh(-1);
+                m_switching = false;
+            }
+            setActiveSet(key, map, false);
+            return;
+        }
+    }
+    if (m_display == DisplayActiveLayer) updateTextureSets(false);
+}
+
+void Viewport3DDock::slotImageStructureChanged()
+{
+    if (!m_structureTimer.isActive()) m_structureTimer.start();
+}
+
+void Viewport3DDock::setActiveSet(const QString &key, int map, bool activateLayer)
+{
+    m_activeKey = key;
+    m_activeMap = qBound(0, map, int(Viewport3DTextureSets::MapCount) - 1);
+    updateTextureSets(activateLayer);
+    slotStateChanged();
+}
+
+void Viewport3DDock::setCanvasVisible(KisNodeSP node, bool visible)
+{
+    // Hidden on the canvas through opacity, not visibility: a hidden group
+    // isn't rendered at all, but the 3D view still needs its pixels.
+    const quint8 opacity = node->opacity();
+    if (!visible && opacity > 0) {
+        m_savedOpacity.insert(node->uuid(), opacity);
+        node->setOpacity(0);
+        m_canvasVisibilityChanged = true;
+    } else if (visible && opacity == 0) {
+        node->setOpacity(m_savedOpacity.value(node->uuid(), OPACITY_OPAQUE_U8));
+        m_canvasVisibilityChanged = true;
+    }
+}
+
+void Viewport3DDock::applyCanvasVisibility(KisImageSP image, const QStringList &keys)
+{
+    using namespace Viewport3DTextureSets;
+    m_canvasVisibilityChanged = false;
+    for (const QString &key : keys) {
+        KisNodeSP set = findSetGroup(image, key);
+        if (!set) continue;
+        setCanvasVisible(set, key == m_activeKey);
+        for (int m = 0; m < MapCount; ++m) {
+            KisNodeSP group = findMapGroup(set, m);
+            if (group) setCanvasVisible(group, m == m_activeMap);
+        }
+    }
+    if (m_canvasVisibilityChanged) {
+        // Recomposite the whole stack once. Per-node dirty requests while
+        // the groups were just created could leave parts of the canvas stale.
+        image->refreshGraphAsync(KisNodeSP(), image->bounds());
+    }
+}
+
+void Viewport3DDock::updateTextureSets(bool activateLayer)
+{
+    using namespace Viewport3DTextureSets;
+    const Viewport3DModel &model = m_viewport->model();
+    KisImageSP image = m_canvas ? m_canvas->image().toStrongRef() : KisImageSP();
+    KisViewManager *viewManager = m_canvas ? m_canvas->viewManager() : nullptr;
+    KisNodeSP activeNode = viewManager ? viewManager->activeNode() : KisNodeSP();
+    KisNodeSP activeLayer = activeNode && qobject_cast<KisLayer*>(activeNode.data()) ? activeNode : KisNodeSP();
+    const QStringList keys = setKeys();
+    const bool sets = image && !model.isEmpty() && hasAnySetGroup(image, keys);
+
+    QVector<Viewport3DWidget::TextureSetSources> sources;
+    QVector<int> meshSet(model.meshes.size(), 0);
+    QVector<bool> paintable;
+
+    if (!sets) {
+        // one texture: the whole image, or the active layer
+        Viewport3DWidget::TextureSetSources s;
+        if (m_display == DisplayActiveLayer && activeLayer) {
+            s.maps[Viewport3DWidget::ColorMap].node = activeLayer;
+        } else {
+            s.maps[Viewport3DWidget::ColorMap].imageProjection = true;
+        }
+        sources.append(s);
+    } else {
+        if (!keys.contains(m_activeKey) || !findSetGroup(image, m_activeKey)) {
+            const int selected = m_viewport->selectedMesh();
+            m_activeKey = selected >= 0 && findSetGroup(image, meshKey(selected)) ? meshKey(selected) : QString();
+            for (int k = 0; m_activeKey.isEmpty() && k < keys.size(); ++k) {
+                if (findSetGroup(image, keys[k])) m_activeKey = keys[k];
+            }
+        }
+        for (const QString &key : keys) {
+            Viewport3DWidget::TextureSetSources s;
+            KisNodeSP set = findSetGroup(image, key);
+            for (int m = 0; set && m < MapCount; ++m) {
+                s.maps[m].node = findMapGroup(set, m);
+            }
+            if (set && key == m_activeKey) {
+                if (m_display == DisplayActiveMap) {
+                    s.maps[Viewport3DWidget::ColorMap].node = findMapGroup(set, m_activeMap);
+                    s.maps[Viewport3DWidget::RoughnessMap] = Viewport3DWidget::TextureSource();
+                    s.maps[Viewport3DWidget::EmissionMap] = Viewport3DWidget::TextureSource();
+                } else if (m_display == DisplayActiveLayer && activeLayer) {
+                    s.maps[Viewport3DWidget::ColorMap].node = activeLayer;
+                    s.maps[Viewport3DWidget::RoughnessMap] = Viewport3DWidget::TextureSource();
+                    s.maps[Viewport3DWidget::EmissionMap] = Viewport3DWidget::TextureSource();
+                }
+            }
+            sources.append(s);
+        }
+        paintable.resize(model.meshes.size());
+        for (int i = 0; i < model.meshes.size(); ++i) {
+            const QString key = model.meshes[i].textureSetKey();
+            meshSet[i] = keys.contains(key) && findSetGroup(image, key) ? keys.indexOf(key) : -1;
+            paintable[i] = key == m_activeKey;
+        }
+
+        applyCanvasVisibility(image, keys);
+
+        if (activateLayer && viewManager && viewManager->nodeManager()) {
+            KisNodeSP mapGroup = findMapGroup(findSetGroup(image, m_activeKey), m_activeMap);
+            QString nodeKey;
+            int nodeMap = -1;
+            const bool alreadyThere = activeNode && locate(activeNode, keys, &nodeKey, &nodeMap)
+                    && nodeKey == m_activeKey && nodeMap == m_activeMap;
+            if (mapGroup && !alreadyThere) {
+                KisNodeSP target = m_lastLayer.value(m_activeKey + QLatin1Char('/') + QString::number(m_activeMap));
+                QString targetKey;
+                int targetMap = -1;
+                if (!target || !locate(target, keys, &targetKey, &targetMap)
+                        || targetKey != m_activeKey || targetMap != m_activeMap) {
+                    target = defaultPaintLayer(mapGroup);
+                }
+                if (!target) target = mapGroup;
+                m_switching = true;
+                viewManager->nodeManager()->slotNonUiActivatedNode(target);
+                m_switching = false;
+                activeNode = target;
+                if (m_display == DisplayActiveLayer && qobject_cast<KisLayer*>(target.data())) {
+                    sources[keys.indexOf(m_activeKey)].maps[Viewport3DWidget::ColorMap].node = target;
+                }
+            }
+        }
+    }
+
+    m_viewport->setTextureSets(sources, meshSet);
+    m_viewport->setPaintableMeshes(paintable);
+    updateTextureSetUi();
+    syncOverlay();
+}
+
+void Viewport3DDock::updateTextureSetUi()
+{
+    const bool sets = hasTextureSets();
+    m_mapCombo->setEnabled(sets);
+    const int index = m_mapCombo->findData(m_activeMap);
+    if (index >= 0 && m_mapCombo->currentIndex() != index) m_mapCombo->setCurrentIndex(index);
+    m_groupsButton->setEnabled(!m_viewport->model().isEmpty());
+    m_groupsButton->setToolButtonStyle(sets ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
+    m_viewport->setPaintTargetHint(sets ? i18n("%1 / %2", m_activeKey, Viewport3DTextureSets::mapDisplayName(m_activeMap)) : QString());
+}
+
+void Viewport3DDock::setDisplay(int display)
+{
+    m_display = qBound(0, display, int(DisplayActiveLayer));
+    m_updatingDisplay = true;
+    for (QAction *action : m_displayGroup->actions()) {
+        action->setChecked(action->data().toInt() == m_display);
+    }
+    m_layerViewButton->setChecked(m_display == DisplayActiveLayer);
+    m_updatingDisplay = false;
+    if (!m_restoring) {
+        updateTextureSets(false);
+        slotStateChanged();
+    }
 }

@@ -7,6 +7,7 @@ set(KRITA_VIEWPORT3D_SOURCES
     Viewport3DStrokeController.cpp
     Viewport3DDocumentState.cpp
     TextureExport.cpp
+    Viewport3DTextureSets.cpp
 )
 
 kis_add_library(kritaviewport3d MODULE ${KRITA_VIEWPORT3D_SOURCES})

@@ -27,6 +27,11 @@
 #include <kis_resources_snapshot.h>
 #include <kis_selection.h>
 #include <kis_tool_freehand_helper.h>
+#include <strokes/KisFreehandStrokeInfo.h>
+#include <kis_distance_information.h>
+#include <QLineF>
+#include <QtMath>
+#include <QtNumeric>
 #include <kis_transaction.h>
 #include <kis_command_utils.h>
 #include <kis_processing_applicator.h>
@@ -64,6 +69,109 @@ protected:
         if (preset && preset->settings() && !qFuzzyCompare(sizeScale, 1.0)) {
             preset->settings()->setPaintOpSize(preset->settings()->paintOpSize() * sizeScale);
         }
+    }
+};
+
+/**
+ * UV mode with symmetry: a second brush paints the mirrored stroke. The
+ * mirrored point of a texture position is only known for the positions the
+ * pointer went through (from the viewport's mirrored pick), so positions in
+ * between, from interpolation or smoothing, are looked up along that path.
+ */
+class SymmetryFreehandHelper : public KisToolFreehandHelper
+{
+public:
+    using KisToolFreehandHelper::KisToolFreehandHelper;
+
+    bool symmetry {false};
+    const QVector<QPair<QPointF, QPointF>> *samples {nullptr};
+
+protected:
+    void createPainters(QVector<KisFreehandStrokeInfo*> &strokeInfos, const KisDistanceInformation &startDist) override
+    {
+        KisToolFreehandHelper::createPainters(strokeInfos, startDist);
+        if (symmetry) {
+            KisToolFreehandHelper::createPainters(strokeInfos, startDist);
+        }
+    }
+
+    void paintAt(const KisPaintInformation &pi) override
+    {
+        KisToolFreehandHelper::paintAt(0, pi);
+        QPointF m;
+        if (symmetry && mirrorOf(pi.pos(), &m)) {
+            KisToolFreehandHelper::paintAt(1, mirrored(pi, m));
+        }
+    }
+
+    void paintLine(const KisPaintInformation &pi1, const KisPaintInformation &pi2) override
+    {
+        KisToolFreehandHelper::paintLine(0, pi1, pi2);
+        mirrorLine(pi1, pi2);
+    }
+
+    void paintBezierCurve(const KisPaintInformation &pi1, const QPointF &control1, const QPointF &control2,
+                          const KisPaintInformation &pi2) override
+    {
+        KisToolFreehandHelper::paintBezierCurve(0, pi1, control1, control2, pi2);
+        mirrorLine(pi1, pi2);
+    }
+
+private:
+    static KisPaintInformation mirrored(const KisPaintInformation &pi, const QPointF &pos)
+    {
+        KisPaintInformation r = pi;
+        r.setPos(pos);
+        r.setCanvasMirroredH(!pi.canvasMirroredH());
+        return r;
+    }
+
+    void mirrorLine(const KisPaintInformation &pi1, const KisPaintInformation &pi2)
+    {
+        if (!symmetry) return;
+        QPointF m1, m2;
+        const bool ok1 = mirrorOf(pi1.pos(), &m1);
+        const bool ok2 = mirrorOf(pi2.pos(), &m2);
+        // the mirrored path may cross a UV seam where the original doesn't
+        const qreal limit = 4.0 * QLineF(pi1.pos(), pi2.pos()).length() + 16.0;
+        if (ok1 && ok2 && QLineF(m1, m2).length() <= limit) {
+            KisToolFreehandHelper::paintLine(1, mirrored(pi1, m1), mirrored(pi2, m2));
+        } else if (ok2) {
+            KisToolFreehandHelper::paintAt(1, mirrored(pi2, m2));
+        }
+    }
+
+    bool mirrorOf(const QPointF &p, QPointF *result) const
+    {
+        if (!samples || samples->isEmpty()) return false;
+        const int n = samples->size();
+        qreal best = 1e30;
+        bool found = false;
+        auto valid = [](const QPointF &m) { return !qIsNaN(m.x()); };
+        for (int i = n - 1; i >= qMax(0, n - 48); --i) {
+            const QPointF &a = (*samples)[i].first;
+            const QPointF &ma = (*samples)[i].second;
+            if (!valid(ma)) continue;
+            // nearest point on the segment to the next sample, or the sample itself
+            qreal t = 0.0;
+            QPointF mb = ma;
+            QPointF b = a;
+            if (i + 1 < n && valid((*samples)[i + 1].second)) {
+                b = (*samples)[i + 1].first;
+                mb = (*samples)[i + 1].second;
+            }
+            const QPointF ab = b - a;
+            const qreal len2 = QPointF::dotProduct(ab, ab);
+            if (len2 > 0.0) t = qBound<qreal>(0.0, QPointF::dotProduct(p - a, ab) / len2, 1.0);
+            const QPointF closest = a + ab * t;
+            const qreal d = QLineF(p, closest).length();
+            if (d < best) {
+                best = d;
+                *result = ma + (mb - ma) * t;
+                found = true;
+            }
+        }
+        return found && best <= 12.0;
     }
 };
 
@@ -193,8 +301,10 @@ void Viewport3DStrokeController::setCanvas(KisCanvas2 *canvas)
     m_layerTextureNode = KisNodeWSP();
     m_layerTextureDirty = QRect();
     if (m_canvas) {
-        m_helper.reset(new KisToolFreehandHelper(m_infoBuilder.data(), m_canvas->resourceManager(),
-                                                 kundo2_i18n("3D Paint")));
+        SymmetryFreehandHelper *helper = new SymmetryFreehandHelper(m_infoBuilder.data(), m_canvas->resourceManager(),
+                                                                    kundo2_i18n("3D Paint"));
+        helper->samples = &m_mirrorSamples;
+        m_helper.reset(helper);
         m_projectionHelper.reset(new ProjectionFreehandHelper(m_infoBuilder.data(), m_canvas->resourceManager(),
                                                               kundo2_i18n("3D Paint")));
         if (m_canvas->image()) {
@@ -260,7 +370,8 @@ qreal Viewport3DStrokeController::brushOutlineDiameter(const QPointF &devicePos)
     return size * sizeScaleAt(devicePos);
 }
 
-bool Viewport3DStrokeController::begin(KoPointerEvent *event, const QPointF &imagePos)
+bool Viewport3DStrokeController::begin(KoPointerEvent *event, const QPointF &imagePos, bool symmetry,
+                                       const QPointF *mirrorPos)
 {
     if (m_active) end();
     if (!m_helper) return false;
@@ -268,6 +379,11 @@ bool Viewport3DStrokeController::begin(KoPointerEvent *event, const QPointF &ima
     KisImageWSP image;
     KisNodeSP node;
     if (!targetNode(&image, &node)) return false;
+
+    static_cast<SymmetryFreehandHelper*>(m_helper.data())->symmetry = symmetry;
+    m_mirrorSamples.clear();
+    const qreal nan = qQNaN();
+    m_mirrorSamples.append(qMakePair(imagePos, mirrorPos ? *mirrorPos : QPointF(nan, nan)));
 
     m_helper->initPaint(event, imagePos, image, node, image.data());
     m_active = true;
@@ -358,13 +474,15 @@ bool Viewport3DStrokeController::beginProjection(KoPointerEvent *event, const QP
     return true;
 }
 
-void Viewport3DStrokeController::move(KoPointerEvent *event, const QPointF &pos)
+void Viewport3DStrokeController::move(KoPointerEvent *event, const QPointF &pos, const QPointF *mirrorPos)
 {
-    Q_UNUSED(pos);
     if (!m_active) return;
     if (m_projecting) {
         m_projectionHelper->paintEvent(event);
     } else {
+        const qreal nan = qQNaN();
+        m_mirrorSamples.append(qMakePair(pos, mirrorPos ? *mirrorPos : QPointF(nan, nan)));
+        if (m_mirrorSamples.size() > 256) m_mirrorSamples.remove(0, m_mirrorSamples.size() - 128);
         m_helper->paintEvent(event);
     }
 }

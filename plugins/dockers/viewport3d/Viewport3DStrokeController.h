@@ -14,6 +14,8 @@
 #include <QRect>
 #include <QScopedPointer>
 #include <QTimer>
+#include <QVector>
+#include <QPair>
 
 #include <kis_canvas2.h>
 #include <kis_types.h>
@@ -62,10 +64,13 @@ public:
     bool canPaint();
 
     /// UV mode: starts a stroke at an image pixel. False when there is nothing to paint on.
-    bool begin(KoPointerEvent *event, const QPointF &imagePos);
+    /// With @p symmetry, a second brush follows the mirrored image positions passed
+    /// as @p mirrorPos here and to move() (null where the mirror point is off the model).
+    bool begin(KoPointerEvent *event, const QPointF &imagePos, bool symmetry = false,
+               const QPointF *mirrorPos = nullptr);
     /// Projection mode: starts a stroke at a viewport position in device pixels.
     bool beginProjection(KoPointerEvent *event, const QPointF &screenPos);
-    void move(KoPointerEvent *event, const QPointF &pos);
+    void move(KoPointerEvent *event, const QPointF &pos, const QPointF *mirrorPos = nullptr);
     void end();
     bool isActive() const { return m_active; }
 
@@ -97,6 +102,7 @@ private:
 
     QScopedPointer<KisPaintingInformationBuilder> m_infoBuilder;
     QScopedPointer<KisToolFreehandHelper> m_helper;           // UV mode, paints on the layer
+    QVector<QPair<QPointF, QPointF>> m_mirrorSamples;         // UV mode symmetry: position, mirror (NaN if none)
     QScopedPointer<KisToolFreehandHelper> m_projectionHelper; // paints into the screen buffer
     bool m_active {false};
     bool m_projecting {false};

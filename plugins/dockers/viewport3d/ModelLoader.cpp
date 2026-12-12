@@ -13,6 +13,7 @@
 
 #include <assimp/Importer.hpp>
 #include <assimp/postprocess.h>
+#include <assimp/material.h>
 #include <assimp/scene.h>
 
 #include <limits>
@@ -75,6 +76,9 @@ bool ModelLoader::load(const QString &path, Viewport3DModel &model, QString *err
         if (mesh.name.isEmpty()) {
             mesh.name = i18n("Mesh %1", m + 1);
         }
+        if (src->mMaterialIndex < scene->mNumMaterials) {
+            mesh.material = QString::fromUtf8(scene->mMaterials[src->mMaterialIndex]->GetName().C_Str());
+        }
         mesh.hasUVs = src->HasTextureCoords(0);
         mesh.boundsMin = QVector3D(inf, inf, inf);
         mesh.boundsMax = -mesh.boundsMin;
@@ -121,6 +125,25 @@ bool ModelLoader::load(const QString &path, Viewport3DModel &model, QString *err
 
     model = result;
     return true;
+}
+
+QString Viewport3DMesh::textureSetKey() const
+{
+    // Assimp names the material it makes up for files without any "DefaultMaterial"
+    if (material.isEmpty() || material == QLatin1String(AI_DEFAULT_MATERIAL_NAME)) {
+        return name;
+    }
+    return material;
+}
+
+QStringList Viewport3DModel::textureSetKeys() const
+{
+    QStringList keys;
+    for (const Viewport3DMesh &mesh : meshes) {
+        const QString key = mesh.textureSetKey();
+        if (!keys.contains(key)) keys.append(key);
+    }
+    return keys;
 }
 
 QString ModelLoader::fileDialogFilter()

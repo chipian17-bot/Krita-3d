@@ -19,7 +19,7 @@ namespace
 const QString ModelAnnotation = QStringLiteral("krita3d_model");
 const QString ViewAnnotation = QStringLiteral("krita3d_view");
 const quint32 ModelMagic = 0x4b33444d; // "K3DM"
-const quint32 ModelVersion = 1;
+const quint32 ModelVersion = 2; // 2: meshes carry their material name
 }
 
 namespace Viewport3DDocumentState
@@ -35,7 +35,7 @@ QByteArray serializeModel(const Viewport3DModel &model)
         out << ModelMagic << ModelVersion << model.sourcePath << model.boundsMin << model.boundsMax
             << qint32(model.meshes.size());
         for (const Viewport3DMesh &mesh : model.meshes) {
-            out << mesh.name << mesh.hasUVs << qint32(mesh.vertexCount) << mesh.boundsMin << mesh.boundsMax
+            out << mesh.name << mesh.material << mesh.hasUVs << qint32(mesh.vertexCount) << mesh.boundsMin << mesh.boundsMax
                 << qint32(mesh.vertices.size());
             out.writeRawData(reinterpret_cast<const char*>(mesh.vertices.constData()),
                              mesh.vertices.size() * int(sizeof(float)));
@@ -57,14 +57,16 @@ bool deserializeModel(const QByteArray &data, Viewport3DModel *model)
     qint32 meshCount = 0;
     Viewport3DModel result;
     in >> magic >> version;
-    if (magic != ModelMagic || version != ModelVersion) return false;
+    if (magic != ModelMagic || version < 1 || version > ModelVersion) return false;
     in >> result.sourcePath >> result.boundsMin >> result.boundsMax >> meshCount;
     if (in.status() != QDataStream::Ok || meshCount < 0 || meshCount > 100000) return false;
 
     for (int i = 0; i < meshCount; ++i) {
         Viewport3DMesh mesh;
         qint32 vertexCount = 0, floats = 0;
-        in >> mesh.name >> mesh.hasUVs >> vertexCount >> mesh.boundsMin >> mesh.boundsMax >> floats;
+        in >> mesh.name;
+        if (version >= 2) in >> mesh.material;
+        in >> mesh.hasUVs >> vertexCount >> mesh.boundsMin >> mesh.boundsMax >> floats;
         if (in.status() != QDataStream::Ok || floats < 0
                 || floats != vertexCount * Viewport3DMesh::FloatsPerVertex
                 || qint64(floats) * qint64(sizeof(float)) > raw.size()) {
@@ -96,6 +98,13 @@ QByteArray serializeView(const View &view)
     o["paintMode"] = view.paintMode;
     o["lockBrushSize"] = view.lockBrushSize;
     o["uvOverlay"] = view.uvOverlay;
+    o["activeTextureSet"] = view.activeTextureSet;
+    o["activeMap"] = view.activeMap;
+    o["display"] = view.display;
+    o["orthographic"] = view.orthographic;
+    o["symmetryX"] = view.symmetryX;
+    o["environmentLight"] = view.environmentLight;
+    o["grid"] = view.grid;
     return QJsonDocument(o).toJson(QJsonDocument::Compact);
 }
 
@@ -118,6 +127,13 @@ View deserializeView(const QByteArray &data)
     view.paintMode = o["paintMode"].toInt(1);
     view.lockBrushSize = o["lockBrushSize"].toBool(true);
     view.uvOverlay = o["uvOverlay"].toBool(true);
+    view.activeTextureSet = o["activeTextureSet"].toString();
+    view.activeMap = o["activeMap"].toInt(0);
+    view.display = o["display"].toInt(0);
+    view.orthographic = o["orthographic"].toBool(false);
+    view.symmetryX = o["symmetryX"].toBool(false);
+    view.environmentLight = o["environmentLight"].toBool(true);
+    view.grid = o["grid"].toBool(true);
     view.valid = true;
     return view;
 }
