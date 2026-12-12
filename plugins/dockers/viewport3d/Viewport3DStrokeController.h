@@ -60,13 +60,18 @@ public:
     void end();
     bool isActive() const { return m_active; }
 
+    /// True while a finished projection stroke is still being rendered and applied.
+    bool isFinishing() const { return m_finishing; }
+
 private Q_SLOTS:
     void slotBufferUpdated(const QRect &rect);
     void slotFlushBuffer();
+    void slotPollBufferDone();
 
 private:
     bool targetNode(KisImageWSP *image, KisNodeSP *node) const;
     void finishProjection();
+    void applyProjection();
 
     QPointer<KisCanvas2> m_canvas;
     QPointer<Viewport3DWidget> m_viewport;
@@ -87,6 +92,8 @@ private:
     QBitArray m_targetChannelFlags;
     QRect m_pendingBufferRect;
     QTimer m_bufferTimer;
+    QTimer m_finishTimer;
+    bool m_finishing {false};
 };
 
 #endif

@@ -113,6 +113,7 @@ protected:
     void wheelEvent(QWheelEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void tabletEvent(QTabletEvent *event) override;
+    void showEvent(QShowEvent *event) override;
 
 private Q_SLOTS:
     void slotImageUpdated(const QRect &rect);
@@ -123,6 +124,7 @@ private:
     struct GpuMesh;
 
     QString shaderHeader() const;
+    bool textureUpdatesWanted() const;
     bool buildPrograms();
     void uploadMeshes();
     void releaseMeshes();

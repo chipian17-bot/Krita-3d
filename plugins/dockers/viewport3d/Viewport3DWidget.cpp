@@ -344,6 +344,7 @@ void Viewport3DWidget::setModel(const Viewport3DModel &model)
     m_meshesDirty = true;
     m_pickCacheValid = false;
     frameAll();
+    if (!m_pendingTextureRect.isEmpty() && !m_textureTimer.isActive()) m_textureTimer.start();
     Q_EMIT selectedMeshChanged(-1);
 }
 
@@ -413,10 +414,23 @@ void Viewport3DWidget::setImage(KisImageWSP image)
     update();
 }
 
+bool Viewport3DWidget::textureUpdatesWanted() const
+{
+    // Converting and uploading the document costs time on every brush dab.
+    // Skip it while nobody can see the result; catch up when shown.
+    return isVisible() && !m_model.isEmpty();
+}
+
 void Viewport3DWidget::slotImageUpdated(const QRect &rect)
 {
     m_pendingTextureRect |= rect;
-    if (!m_textureTimer.isActive()) m_textureTimer.start();
+    if (textureUpdatesWanted() && !m_textureTimer.isActive()) m_textureTimer.start();
+}
+
+void Viewport3DWidget::showEvent(QShowEvent *event)
+{
+    QOpenGLWidget::showEvent(event);
+    if (!m_pendingTextureRect.isEmpty() && !m_textureTimer.isActive()) m_textureTimer.start();
 }
 
 void Viewport3DWidget::slotImageSizeChanged()
@@ -428,7 +442,7 @@ void Viewport3DWidget::slotImageSizeChanged()
 
 void Viewport3DWidget::slotFlushTextureUpdates()
 {
-    if (!m_glReady) return;
+    if (!m_glReady || !textureUpdatesWanted()) return; // pending area is kept for later
     makeCurrent();
     uploadTexture(m_pendingTextureRect);
     doneCurrent();

@@ -28,6 +28,8 @@
 #include <kis_selection.h>
 #include <kis_tool_freehand_helper.h>
 #include <kis_transaction.h>
+#include <kis_command_utils.h>
+#include <kis_processing_applicator.h>
 
 #include "Viewport3DWidget.h"
 
@@ -59,6 +61,9 @@ Viewport3DStrokeController::Viewport3DStrokeController()
     m_bufferTimer.setSingleShot(true);
     m_bufferTimer.setInterval(16);
     connect(&m_bufferTimer, SIGNAL(timeout()), SLOT(slotFlushBuffer()));
+
+    m_finishTimer.setInterval(10);
+    connect(&m_finishTimer, SIGNAL(timeout()), SLOT(slotPollBufferDone()));
 }
 
 Viewport3DStrokeController::~Viewport3DStrokeController()
@@ -123,6 +128,7 @@ bool Viewport3DStrokeController::begin(KoPointerEvent *event, const QPointF &ima
 bool Viewport3DStrokeController::beginProjection(KoPointerEvent *event, const QPointF &screenPos)
 {
     if (m_active) end();
+    if (m_finishing) return false; // previous stroke is still being applied
     if (!m_projectionHelper || !m_viewport) return false;
 
     KisImageWSP image;
@@ -145,7 +151,8 @@ bool Viewport3DStrokeController::beginProjection(KoPointerEvent *event, const QP
     m_bufferImage = new KisImage(nullptr, size.width(), size.height(), cs, QStringLiteral("viewport3d stroke"));
     m_bufferLayer = new KisPaintLayer(m_bufferImage, QStringLiteral("stroke"), OPACITY_OPAQUE_U8, cs);
     m_bufferImage->addNode(m_bufferLayer, m_bufferImage->rootLayer());
-    m_bufferImage->initialRefreshGraph();
+    // No initialRefreshGraph(): the layer is empty, and it would block the
+    // GUI thread until the image's workers are free.
     connect(m_bufferImage.data(), SIGNAL(sigImageUpdated(QRect)), this, SLOT(slotBufferUpdated(QRect)),
             Qt::QueuedConnection);
 
@@ -196,30 +203,49 @@ void Viewport3DStrokeController::slotFlushBuffer()
 
 void Viewport3DStrokeController::finishProjection()
 {
-    m_bufferTimer.stop();
+    // Never wait for the buffer image on the GUI thread: its stroke may need
+    // the GUI thread itself (brush resources, updates), which would deadlock.
+    // Poll until it is idle instead.
     m_projecting = false;
+    m_finishing = true;
+    m_finishTimer.start();
+}
+
+void Viewport3DStrokeController::slotPollBufferDone()
+{
+    if (m_bufferImage && !m_bufferImage->isIdle()) return;
+    m_finishTimer.stop();
+    applyProjection();
+    m_finishing = false;
+}
+
+void Viewport3DStrokeController::applyProjection()
+{
+    m_bufferTimer.stop();
 
     KisImageSP bufferImage = m_bufferImage;
     m_bufferImage.clear();
     m_bufferLayer.clear();
-    if (bufferImage) {
-        bufferImage->disconnect(this);
-        bufferImage->waitForDone();
-        // upload the complete stroke before baking
-        const QRect b = bufferImage->bounds();
-        m_viewport->updateProjectionStroke(
-            bufferImage->projection()->convertToQImage(nullptr, b.x(), b.y(), b.width(), b.height()), b);
-    }
     m_pendingBufferRect = QRect();
 
-    KisImageWSP image = m_canvas ? m_canvas->image() : KisImageWSP();
     KisNodeSP node = m_targetNode;
     m_targetNode.clear();
+    KisSelectionSP selection = m_targetSelection;
+    m_targetSelection.clear();
 
-    if (!image || !node || !node->paintDevice() || !m_viewport) {
-        if (m_viewport) m_viewport->endProjectionStroke();
+    if (!m_viewport) return;
+
+    KisImageWSP image = m_canvas ? m_canvas->image() : KisImageWSP();
+    if (!bufferImage || !image || !node || !node->paintDevice() || node->image() != image) {
+        m_viewport->endProjectionStroke();
         return;
     }
+
+    // final state of the stroke, then project it into texture space
+    bufferImage->disconnect(this);
+    const QRect b = bufferImage->bounds();
+    m_viewport->updateProjectionStroke(
+        bufferImage->projection()->convertToQImage(nullptr, b.x(), b.y(), b.width(), b.height()), b);
 
     const QRect bounds = image->bounds();
     QRect touched;
@@ -233,23 +259,28 @@ void Viewport3DStrokeController::finishProjection()
     const QImage part = baked.copy(touched).convertToFormat(QImage::Format_ARGB32);
     const QPoint origin = bounds.topLeft() + touched.topLeft();
     src->convertFromQImage(part, nullptr, origin.x(), origin.y());
-
     const QRect dirty(origin, touched.size());
 
-    image->barrierLock();
-    {
-        KisTransaction transaction(kundo2_i18n("3D Paint"), dst);
-        KisPainter gc(dst, m_targetSelection);
-        gc.setCompositeOpId(m_targetCompositeOp.isEmpty() ? COMPOSITE_OVER : m_targetCompositeOp);
-        if (!m_targetChannelFlags.isEmpty()) {
-            gc.setChannelFlags(m_targetChannelFlags);
-        }
-        gc.bitBlt(dirty.topLeft(), src, dirty);
-        gc.end();
-        transaction.commit(image->undoAdapter());
-    }
-    image->unlock();
-    node->setDirty(dirty);
+    const QString compositeOp = m_targetCompositeOp.isEmpty() ? QString(COMPOSITE_OVER) : m_targetCompositeOp;
+    const QBitArray channelFlags = m_targetChannelFlags;
 
-    m_targetSelection.clear();
+    // Composite inside the image's own stroke queue, like any other edit,
+    // so nothing on the GUI thread has to wait for the image.
+    KisProcessingApplicator applicator(image, node, KisProcessingApplicator::NONE,
+                                       KisImageSignalVector(), kundo2_i18n("3D Paint"));
+    applicator.applyCommand(new KisCommandUtils::LambdaCommand(
+        [node, dst, src, selection, compositeOp, channelFlags, dirty]() mutable -> KUndo2Command* {
+            KisTransaction transaction(dst);
+            KisPainter gc(dst, selection);
+            gc.setCompositeOpId(compositeOp);
+            if (!channelFlags.isEmpty()) {
+                gc.setChannelFlags(channelFlags);
+            }
+            gc.bitBlt(dirty.topLeft(), src, dirty);
+            gc.end();
+            node->setDirty(dirty);
+            return transaction.endAndTake();
+        }),
+        KisStrokeJobData::SEQUENTIAL, KisStrokeJobData::EXCLUSIVE);
+    applicator.end();
 }

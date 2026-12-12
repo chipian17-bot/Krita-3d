@@ -151,6 +151,21 @@ jobs:
           $llvm = (Get-ChildItem "$root\tools" -Directory -Filter 'llvm-mingw-*' | Select-Object -First 1).FullName
           Copy-Item "$llvm\x86_64-w64-mingw32\bin\*.dll" "$pkg\bin\" -Force
 
+          # Let bin\krita.exe also start when double-clicked directly:
+          # DLLs from lib next to the exe, and a qt.conf that points Qt at its
+          # plugins (otherwise: "no Qt platform plugin could be initialized").
+          Get-ChildItem "$pkg\lib" -Filter *.dll -ErrorAction SilentlyContinue | ForEach-Object {
+            if (-not (Test-Path "$pkg\bin\$($_.Name)")) { Copy-Item $_.FullName "$pkg\bin\" }
+          }
+          $qwindows = Get-ChildItem $pkg -Recurse -Filter qwindows.dll | Select-Object -First 1
+          if (-not $qwindows) { throw "Qt platform plugin qwindows.dll is missing from the package" }
+          $pluginsRel = $qwindows.Directory.Parent.FullName.Substring($pkg.Length + 1).Replace('\', '/')
+          $qtConf = @('[Paths]', 'Prefix = ..', "Plugins = $pluginsRel")
+          $qmlDir = Get-ChildItem $pkg -Recurse -Directory -Filter QtQuick | Where-Object { Test-Path "$($_.FullName)\..\QtQml" } | Select-Object -First 1
+          if ($qmlDir) { $qtConf += "Qml2Imports = $($qmlDir.Parent.FullName.Substring($pkg.Length + 1).Replace('\', '/'))" }
+          Set-Content -Path "$pkg\bin\qt.conf" -Value $qtConf -Encoding ascii
+          Write-Host "qt.conf:"; Get-Content "$pkg\bin\qt.conf"
+
           # Fail the build if any exe/dll imports a DLL that is neither in the
           # package nor part of Windows, instead of finding out on a user's PC.
           $have = @{}
