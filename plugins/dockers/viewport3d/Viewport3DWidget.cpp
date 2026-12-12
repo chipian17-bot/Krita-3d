@@ -18,6 +18,9 @@
 #include <QOpenGLVertexArrayObject>
 #include <QWheelEvent>
 #include <QtMath>
+#include <QPainter>
+
+#include <klocalizedstring.h>
 
 #include <kis_debug.h>
 #include <kis_image.h>
@@ -78,13 +81,9 @@ uniform sampler2D uShadowMap;
 uniform int uMode;          // 0 lit, 1 flat, 2 wireframe, 3 unlit
 uniform bool uHasTexture;
 uniform bool uHasUVs;
-uniform bool uSelected;
 uniform vec3 uLightDir;     // direction towards the light
 uniform vec3 uEye;
 uniform float uShadowTexel;
-uniform bool uStrokeActive;
-uniform sampler2D uStrokeTex;   // premultiplied, screen space, row 0 = top
-uniform vec2 uViewportSize;
 
 DECLARE_FRAG_OUTPUT
 
@@ -120,16 +119,7 @@ vec3 albedo()
     }
     // Krita image rows go top to bottom, UV v goes bottom to top.
     vec4 t = texture(uTexture, vec2(vUV.x, 1.0 - vUV.y));
-    vec3 color = mix(base, t.rgb, t.a);
-    if (uStrokeActive) {
-        // live preview of the stroke being painted, seen through the camera
-        vec2 s = gl_FragCoord.xy / uViewportSize;
-        vec4 p = texture(uStrokeTex, vec2(s.x, 1.0 - s.y));
-        vec3 v = normalize(uEye - vPos);
-        float facing = smoothstep(0.05, 0.3, abs(dot(normalize(vNormal), v)));
-        color = color * (1.0 - p.a * facing) + p.rgb * facing;
-    }
-    return color;
+    return mix(base, t.rgb, t.a);
 }
 
 vec3 shade(vec3 n, vec3 color, float shadow)
@@ -147,7 +137,7 @@ void main()
 {
     vec3 color;
     if (uMode == 2) {
-        vec3 lineColor = uSelected ? vec3(1.0, 0.62, 0.20) : vec3(0.85);
+        vec3 lineColor = vec3(0.85);
         vec3 fill = gl_FrontFacing ? vec3(0.19) : vec3(0.15);
         color = mix(fill, lineColor, edgeFactor());
     } else {
@@ -166,11 +156,6 @@ void main()
                 shadow = shadowFactor(n);
             }
             color = shade(n, base, shadow);
-        }
-        if (uSelected) {
-            vec3 v = normalize(uEye - vPos);
-            float rim = pow(1.0 - abs(dot(normalize(vNormal), v)), 3.0);
-            color = mix(color, vec3(1.0, 0.62, 0.20), 0.08 + 0.35 * rim);
         }
     }
     FRAG_COLOR = vec4(color, 1.0);
@@ -255,8 +240,9 @@ const char *bakeFragmentSrc = R"(
 in vec4 vClip;
 in vec3 vPos;
 in vec3 vNormal;
-uniform int uPass;              // 0 stroke, 1 coverage
-uniform sampler2D uStrokeTex;   // premultiplied, row 0 = top
+uniform int uPass;              // 0 color, 1 weight (r) and coverage (g)
+uniform sampler2D uStrokeTex;   // stroke buffer now, premultiplied, row 0 = top
+uniform sampler2D uRefTex;      // stroke buffer before the stroke, same format
 uniform sampler2D uDepthTex;    // scene depth seen by the camera
 uniform vec3 uEye;
 uniform float uNear;
@@ -271,26 +257,44 @@ float linearDepth(float d)
 
 void main()
 {
+    float weight = 0.0;
+    vec4 p = vec4(0.0);
+    if (vClip.w > 0.0) {
+        vec3 ndc = vClip.xyz / vClip.w;
+        if (abs(ndc.x) <= 1.0 && abs(ndc.y) <= 1.0) {
+            vec2 s = ndc.xy * 0.5 + 0.5;
+            float sceneDepth = linearDepth(texture(uDepthTex, s).r);
+            float fragDepth = linearDepth(ndc.z * 0.5 + 0.5);
+            if (fragDepth <= sceneDepth * 1.01 + 0.002 * (uFar - uNear) / 100.0) { // not hidden
+                vec2 t = vec2(s.x, 1.0 - s.y);
+                p = texture(uStrokeTex, t);
+                // Only texels the stroke changed are written back, so the
+                // rest of the layer never gets resampled.
+                vec4 d = abs(p - texture(uRefTex, t));
+                float changed = step(0.6 / 255.0, max(max(d.r, d.g), max(d.b, d.a)));
+                vec3 v = normalize(uEye - vPos);
+                float facing = smoothstep(0.05, 0.3, abs(dot(normalize(vNormal), v)));
+                weight = changed * facing;
+            }
+        }
+    }
     if (uPass == 1) {
-        FRAG_COLOR = vec4(1.0);
+        FRAG_COLOR = vec4(weight, 1.0, 0.0, 1.0);
         return;
     }
-    if (vClip.w <= 0.0) discard;
-    vec3 ndc = vClip.xyz / vClip.w;
-    if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0) discard;
-    vec2 s = ndc.xy * 0.5 + 0.5;
-
-    float sceneDepth = linearDepth(texture(uDepthTex, s).r);
-    float fragDepth = linearDepth(ndc.z * 0.5 + 0.5);
-    if (fragDepth > sceneDepth * 1.01 + 0.002 * (uFar - uNear) / 100.0) discard; // hidden
-
-    vec3 v = normalize(uEye - vPos);
-    float facing = smoothstep(0.05, 0.3, abs(dot(normalize(vNormal), v)));
-
-    vec4 p = texture(uStrokeTex, vec2(s.x, 1.0 - s.y));
-    float a = p.a * facing;
     vec3 rgb = p.a > 0.0 ? p.rgb / p.a : vec3(0.0);
-    FRAG_COLOR = vec4(rgb, a);
+    FRAG_COLOR = vec4(rgb, p.a);
+}
+)";
+
+// Layer texture seen through the camera: the starting content of the stroke buffer.
+const char *backgroundFragmentSrc = R"(
+in vec2 vUV;
+uniform sampler2D uTexture;
+DECLARE_FRAG_OUTPUT
+void main()
+{
+    FRAG_COLOR = texture(uTexture, vec2(vUV.x, 1.0 - vUV.y));
 }
 )";
 } // namespace
@@ -307,6 +311,22 @@ Viewport3DWidget::Viewport3DWidget(QWidget *parent)
 {
     setFocusPolicy(Qt::StrongFocus);
     setMinimumSize(160, 160);
+    setMouseTracking(true);                  // brush outline
+    setAttribute(Qt::WA_TabletTracking);     // and for a hovering pen
+
+    // Mipmaps of a big texture are costly; rebuild them once painting pauses.
+    m_mipmapTimer.setSingleShot(true);
+    m_mipmapTimer.setInterval(400);
+    connect(&m_mipmapTimer, &QTimer::timeout, this, [this]() {
+        if (!m_glReady || !m_texture) return;
+        makeCurrent();
+        glBindTexture(GL_TEXTURE_2D, m_texture);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        doneCurrent();
+        update();
+    });
 
     m_textureTimer.setSingleShot(true);
     m_textureTimer.setInterval(30);
@@ -322,8 +342,11 @@ Viewport3DWidget::~Viewport3DWidget()
         makeCurrent();
         releaseMeshes();
         if (m_texture) glDeleteTextures(1, &m_texture);
+        if (m_layerTex) glDeleteTextures(1, &m_layerTex);
         if (m_shadowTex) glDeleteTextures(1, &m_shadowTex);
         if (m_shadowFbo) glDeleteFramebuffers(1, &m_shadowFbo);
+        m_bakeFbo.reset();
+        m_backgroundProgram.reset();
         m_mainProgram.reset();
         m_depthProgram.reset();
         m_pickProgram.reset();
@@ -352,6 +375,7 @@ void Viewport3DWidget::setViewMode(ViewMode mode)
 {
     if (m_viewMode == mode) return;
     m_viewMode = mode;
+    m_shadowDirty = true;
     update();
 }
 
@@ -378,6 +402,7 @@ void Viewport3DWidget::setSelectedMesh(int index)
 
 void Viewport3DWidget::frameAll()
 {
+    if (m_projActive) return; // the camera is frozen while a stroke is projected
     if (m_model.isEmpty()) {
         m_target = QVector3D();
         m_sceneRadius = 1.0f;
@@ -471,7 +496,7 @@ void Viewport3DWidget::uploadTexture(const QRect &requested)
         glBindTexture(GL_TEXTURE_2D, m_texture);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, bounds.width(), bounds.height(), 0,
                      GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
@@ -491,7 +516,9 @@ void Viewport3DWidget::uploadTexture(const QRect &requested)
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glTexSubImage2D(GL_TEXTURE_2D, 0, rect.x() - bounds.x(), rect.y() - bounds.y(),
                     img.width(), img.height(), GL_RGBA, GL_UNSIGNED_BYTE, img.constBits());
-    glGenerateMipmap(GL_TEXTURE_2D);
+    // mipmaps are stale now: sample level 0 until they are rebuilt
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    m_mipmapTimer.start();
 }
 
 // ---------------------------------------------------------------------------
@@ -535,6 +562,7 @@ bool Viewport3DWidget::buildPrograms()
     ok = build(m_depthProgram, depthVertexSrc, depthFragmentSrc) && ok;
     ok = build(m_pickProgram, pickVertexSrc, pickFragmentSrc) && ok;
     ok = build(m_bakeProgram, bakeVertexSrc, bakeFragmentSrc) && ok;
+    ok = build(m_backgroundProgram, pickVertexSrc, backgroundFragmentSrc) && ok;
     return ok;
 }
 
@@ -544,10 +572,15 @@ void Viewport3DWidget::initializeGL()
     connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, [this]() {
         makeCurrent();
         releaseMeshes();
+        if (m_projActive) endProjectionStroke();
         if (m_texture) glDeleteTextures(1, &m_texture);
+        if (m_layerTex) glDeleteTextures(1, &m_layerTex);
         if (m_shadowTex) glDeleteTextures(1, &m_shadowTex);
         if (m_shadowFbo) glDeleteFramebuffers(1, &m_shadowFbo);
-        m_texture = m_shadowTex = m_shadowFbo = 0;
+        m_texture = m_layerTex = m_shadowTex = m_shadowFbo = 0;
+        m_layerTexSize = QSize();
+        m_bakeFbo.reset();
+        m_shadowDirty = true;
         m_pickCacheValid = false;
         doneCurrent();
         m_glReady = false;
@@ -693,6 +726,8 @@ void Viewport3DWidget::resizeGL(int w, int h)
 void Viewport3DWidget::viewChanged()
 {
     m_pickCacheValid = false;
+    m_shadowDirty = true; // the light follows the camera
+    m_outlineValid = false;
     update();
 }
 
@@ -729,6 +764,7 @@ void Viewport3DWidget::paintGL()
     const int vw = int(width() * dpr);
     const int vh = int(height() * dpr);
 
+    glDisable(GL_SCISSOR_TEST);
     glClearColor(0.22f, 0.22f, 0.23f, 1.0f);
     glViewport(0, 0, vw, vh);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -742,8 +778,10 @@ void Viewport3DWidget::paintGL()
     glDisable(GL_BLEND);
 
     const QMatrix4x4 light = lightMatrix();
-    if (m_viewMode == Lit) {
+    if (m_viewMode == Lit && (m_shadowDirty || !m_shadowFbo)) {
+        // only the camera and mesh visibility move the shadows, not painting
         renderShadowMap(light);
+        m_shadowDirty = false;
         glViewport(0, 0, vw, vh);
     }
 
@@ -759,33 +797,86 @@ void Viewport3DWidget::paintGL()
     m_mainProgram->setUniformValue("uHasTexture", m_texture != 0);
     m_mainProgram->setUniformValue("uTexture", 0);
     m_mainProgram->setUniformValue("uShadowMap", 1);
-    m_mainProgram->setUniformValue("uStrokeTex", 2);
-    m_mainProgram->setUniformValue("uStrokeActive", m_projActive && m_strokeTex != 0);
-    m_mainProgram->setUniformValue("uViewportSize", QVector2D(vw, vh));
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_texture);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, m_viewMode == Lit ? m_shadowTex : 0);
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, m_projActive ? m_strokeTex : 0);
     glActiveTexture(GL_TEXTURE0);
 
     for (int i = 0; i < m_gpuMeshes.size(); ++i) {
         if (!m_meshVisible[i]) continue;
-        m_mainProgram->setUniformValue("uSelected", i == m_selectedMesh);
         m_mainProgram->setUniformValue("uHasUVs", m_model.meshes[i].hasUVs);
         drawMesh(i);
     }
     m_mainProgram->release();
 
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, 0);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, 0);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, 0);
     glDisable(GL_DEPTH_TEST);
+
+    paintOverlay();
+}
+
+void Viewport3DWidget::paintOverlay()
+{
+    QPainter gc(this);
+    gc.setRenderHint(QPainter::Antialiasing, true);
+
+    // which mesh strokes land on
+    if (m_paintingEnabled) {
+        const QString name = paintTargetName();
+        const QString text = name.isEmpty() ? i18n("Painting on: all visible meshes")
+                                            : i18n("Painting on: %1", name);
+        QFont font = gc.font();
+        font.setPointSizeF(qMax(7.0, font.pointSizeF() * 0.9));
+        gc.setFont(font);
+        const QRect box = gc.fontMetrics().boundingRect(text).adjusted(-6, -3, 6, 3);
+        const QRect r(QPoint(8, 8), box.size());
+        gc.setPen(Qt::NoPen);
+        gc.setBrush(QColor(0, 0, 0, 120));
+        gc.drawRoundedRect(r, 3, 3);
+        gc.setPen(QColor(235, 235, 235));
+        gc.drawText(r, Qt::AlignCenter, text);
+    }
+
+    // brush outline at the cursor
+    const bool navigating = m_drag != Drag::None && m_drag != Drag::Paint;
+    if (m_paintingEnabled && m_strokeController && !navigating && !m_spaceHeld
+            && rect().contains(m_hoverPos.toPoint())) {
+        if (!m_outlineValid) {
+            // needs the pick buffers, which can't be rendered in the middle of a paint
+            QTimer::singleShot(0, this, [this]() { updateBrushOutline(); update(); });
+        }
+        const qreal diameter = m_outlineDiameter;
+        if (m_outlineValid && diameter > 1.0) {
+            const QRectF circle(m_hoverPos.x() - diameter / 2, m_hoverPos.y() - diameter / 2, diameter, diameter);
+            gc.setBrush(Qt::NoBrush);
+            gc.setPen(QPen(QColor(0, 0, 0, 160), 2.5));
+            gc.drawEllipse(circle);
+            gc.setPen(QPen(QColor(255, 255, 255, 220), 1.0));
+            gc.drawEllipse(circle);
+        }
+    }
+}
+
+void Viewport3DWidget::updateBrushOutline()
+{
+    m_outlineValid = true;
+    m_outlineDiameter = 0.0;
+    if (!m_strokeController || !m_paintingEnabled || !rect().contains(m_hoverPos.toPoint())) return;
+    const qreal dpr = devicePixelRatioF();
+    m_outlineDiameter = m_strokeController->brushOutlineDiameter(m_hoverPos * dpr) / dpr;
+}
+
+void Viewport3DWidget::resetView()
+{
+    if (m_projActive) return;
+    m_yaw = 35.0f;
+    m_pitch = 20.0f;
+    frameAll();
 }
 
 void Viewport3DWidget::renderPickCache()
@@ -867,16 +958,128 @@ bool Viewport3DWidget::imagePosition(const PickResult &pick, QPointF *imagePos) 
 // Projection painting
 // ---------------------------------------------------------------------------
 
+bool Viewport3DWidget::isMeshPaintable(int index) const
+{
+    if (index < 0 || index >= m_model.meshes.size() || !isMeshVisible(index) || !m_model.meshes[index].hasUVs) {
+        return false;
+    }
+    return m_selectedMesh < 0 || m_selectedMesh == index;
+}
+
+QString Viewport3DWidget::paintTargetName() const
+{
+    if (m_selectedMesh >= 0 && m_selectedMesh < m_model.meshes.size()) {
+        return m_model.meshes[m_selectedMesh].name;
+    }
+    return QString();
+}
+
+qreal Viewport3DWidget::devicePixelsPerTexel(const QPointF &devicePos)
+{
+    if (!m_glReady || m_model.isEmpty() || !m_image) return 0.0;
+    if (!m_pickCacheValid) renderPickCache();
+
+    const int w = m_pickIds.width();
+    const int h = m_pickIds.height();
+    const QRect b = m_image->bounds();
+
+    auto sample = [&](int x, int y, int *mesh, QPointF *texel) {
+        if (x < 0 || y < 0 || x >= w || y >= h) return false;
+        const int py = h - 1 - y;
+        const uchar *id = m_pickIds.constScanLine(py) + x * 4;
+        const uchar *uv = m_pickUVs.constScanLine(py) + x * 4;
+        *mesh = id[0] * 256 + id[1] - 1;
+        if (*mesh < 0) return false;
+        *texel = QPointF((uv[0] * 256 + uv[1]) / 65535.0 * b.width(),
+                         (uv[2] * 256 + uv[3]) / 65535.0 * b.height());
+        return true;
+    };
+
+    const int cx = qRound(devicePos.x());
+    const int cy = qRound(devicePos.y());
+    int mesh = -1;
+    QPointF center;
+    if (!sample(cx, cy, &mesh, &center)) return 0.0;
+
+    // texels covered by a few screen pixels around the point, in x and y
+    qreal total = 0.0;
+    int count = 0;
+    const int step = 3;
+    const QPoint dirs[4] = {QPoint(step, 0), QPoint(-step, 0), QPoint(0, step), QPoint(0, -step)};
+    for (const QPoint &d : dirs) {
+        int m = -1;
+        QPointF t;
+        if (!sample(cx + d.x(), cy + d.y(), &m, &t) || m != mesh) continue;
+        const qreal len = QLineF(center, t).length();
+        if (len <= 0.0 || len > 0.25 * qMax(b.width(), b.height())) continue; // seam
+        total += len / step;
+        ++count;
+    }
+    if (!count || total <= 0.0) return 0.0;
+    return count / total; // screen pixels per texel
+}
+
 QSize Viewport3DWidget::strokeBufferSize() const
 {
     const qreal dpr = devicePixelRatioF();
     return QSize(qMax(1, int(width() * dpr)), qMax(1, int(height() * dpr)));
 }
 
-bool Viewport3DWidget::beginProjectionStroke()
+void Viewport3DWidget::updateLayerTexture(const QImage &image, const QPoint &offset, const QSize &size)
 {
-    if (!m_glReady || m_model.isEmpty()) return false;
+    if (!m_glReady || size.isEmpty()) return;
+    makeCurrent();
+    if (!m_layerTex || m_layerTexSize != size) {
+        if (!m_layerTex) glGenTextures(1, &m_layerTex);
+        glBindTexture(GL_TEXTURE_2D, m_layerTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, size.width(), size.height(), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        // nearest when magnified, so texels come back unchanged after the round trip
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        m_layerTexSize = size;
+    }
+    if (!image.isNull()) {
+        const QImage img = image.convertToFormat(QImage::Format_RGBA8888);
+        glBindTexture(GL_TEXTURE_2D, m_layerTex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, offset.x(), offset.y(), img.width(), img.height(),
+                        GL_RGBA, GL_UNSIGNED_BYTE, img.constBits());
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    doneCurrent();
+}
+
+namespace
+{
+GLuint createScreenTexture(QOpenGLExtraFunctions *f, const QSize &size, const void *pixels)
+{
+    GLuint tex = 0;
+    f->glGenTextures(1, &tex);
+    f->glBindTexture(GL_TEXTURE_2D, tex);
+    f->glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    f->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, size.width(), size.height(), 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    f->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    f->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    f->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    f->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    f->glBindTexture(GL_TEXTURE_2D, 0);
+    return tex;
+}
+} // namespace
+
+bool Viewport3DWidget::beginProjectionStroke(QImage *background)
+{
+    if (!m_glReady || m_model.isEmpty() || !m_layerTex) return false;
     endProjectionStroke();
+
+    bool anyPaintable = false;
+    for (int i = 0; i < m_model.meshes.size(); ++i) anyPaintable |= isMeshPaintable(i);
+    if (!anyPaintable) return false;
+
+    // the pick buffers tell which texels a screen area covers
+    if (!m_pickCacheValid) renderPickCache();
 
     makeCurrent();
     if (m_meshesDirty) uploadMeshes();
@@ -913,27 +1116,71 @@ bool Viewport3DWidget::beginProjectionStroke()
         if (m_meshVisible[i]) drawMesh(i);
     }
     m_depthProgram->release();
+    glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
+
+    // The active layer as the camera sees it, on the meshes that can be
+    // painted. Other meshes only occlude. The brush paints over this, so
+    // blending modes and color mixing see the real layer content.
+    if (background) {
+        QOpenGLFramebufferObject fbo(m_strokeSize, QOpenGLFramebufferObject::Depth);
+        fbo.bind();
+        glViewport(0, 0, m_strokeSize.width(), m_strokeSize.height());
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        glDisable(GL_BLEND);
+
+        m_depthProgram->bind();
+        m_depthProgram->setUniformValue("uLightMatrix", m_strokeViewProj);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        for (int i = 0; i < m_gpuMeshes.size(); ++i) {
+            if (m_meshVisible[i] && !isMeshPaintable(i)) drawMesh(i);
+        }
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        m_depthProgram->release();
+
+        m_backgroundProgram->bind();
+        m_backgroundProgram->setUniformValue("uViewProj", m_strokeViewProj);
+        m_backgroundProgram->setUniformValue("uTexture", 0);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, m_layerTex);
+        for (int i = 0; i < m_gpuMeshes.size(); ++i) {
+            if (isMeshPaintable(i)) drawMesh(i);
+        }
+        glBindTexture(GL_TEXTURE_2D, 0);
+        m_backgroundProgram->release();
+
+        QImage img(m_strokeSize, QImage::Format_RGBA8888);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glReadPixels(0, 0, m_strokeSize.width(), m_strokeSize.height(), GL_RGBA, GL_UNSIGNED_BYTE, img.bits());
+        fbo.release();
+        *background = img.mirrored(false, true); // GL rows are bottom-up
+    }
     glDisable(GL_DEPTH_TEST);
     glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
 
-    // empty stroke buffer
-    glGenTextures(1, &m_strokeTex);
-    glBindTexture(GL_TEXTURE_2D, m_strokeTex);
-    QImage clear(m_strokeSize, QImage::Format_RGBA8888_Premultiplied);
-    clear.fill(Qt::transparent);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, m_strokeSize.width(), m_strokeSize.height(), 0,
-                 GL_RGBA, GL_UNSIGNED_BYTE, clear.constBits());
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    // reference and live buffer start out the same (transparent until set)
+    m_strokeTex = createScreenTexture(this, m_strokeSize, nullptr);
+    m_refTex = createScreenTexture(this, m_strokeSize, nullptr);
     doneCurrent();
 
     m_projActive = true;
-    update();
     return true;
+}
+
+void Viewport3DWidget::setProjectionReference(const QImage &image)
+{
+    if (!m_projActive || image.size() != m_strokeSize) return;
+    const QImage img = image.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    makeCurrent();
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    for (GLuint tex : {m_refTex, m_strokeTex}) {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, img.width(), img.height(), GL_RGBA, GL_UNSIGNED_BYTE, img.constBits());
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    doneCurrent();
 }
 
 void Viewport3DWidget::updateProjectionStroke(const QImage &image, const QRect &rect)
@@ -953,45 +1200,77 @@ void Viewport3DWidget::updateProjectionStroke(const QImage &image, const QRect &
     glTexSubImage2D(GL_TEXTURE_2D, 0, r.x(), r.y(), r.width(), r.height(), GL_RGBA, GL_UNSIGNED_BYTE, img.constBits());
     glBindTexture(GL_TEXTURE_2D, 0);
     doneCurrent();
-    update();
+}
+
+QRect Viewport3DWidget::textureRectForScreenRect(const QRect &screenRect, const QSize &textureSize) const
+{
+    const int w = m_pickIds.width();
+    const int h = m_pickIds.height();
+    const QRect r = screenRect & QRect(0, 0, w, h);
+    if (r.isEmpty() || !m_pickCacheValid) return QRect();
+
+    int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
+    for (int y = r.top(); y <= r.bottom(); ++y) {
+        const int py = h - 1 - y;
+        const uchar *ids = m_pickIds.constScanLine(py);
+        const uchar *uvs = m_pickUVs.constScanLine(py);
+        for (int x = r.left(); x <= r.right(); ++x) {
+            const int mesh = ids[x * 4] * 256 + ids[x * 4 + 1] - 1;
+            if (!isMeshPaintable(mesh)) continue;
+            const uchar *uv = uvs + x * 4;
+            const int tx = int((uv[0] * 256 + uv[1]) / 65535.0 * textureSize.width());
+            const int ty = int((1.0 - (uv[2] * 256 + uv[3]) / 65535.0) * textureSize.height());
+            x0 = qMin(x0, tx); x1 = qMax(x1, tx);
+            y0 = qMin(y0, ty); y1 = qMax(y1, ty);
+        }
+    }
+    if (x1 < x0) return QRect();
+
+    // screen samples can skip texels between them when zoomed out
+    const qreal spread = qMax(qreal(x1 - x0 + 1) / r.width(), qreal(y1 - y0 + 1) / r.height());
+    const int margin = 2 + int(qCeil(spread * 2.0));
+    return QRect(QPoint(x0, y0), QPoint(x1, y1)).adjusted(-margin, -margin, margin, margin)
+            & QRect(QPoint(), textureSize);
 }
 
 namespace
 {
-// Grows painted texels into texels no triangle covers, so that bilinear
-// filtering and mipmaps don't pull unpainted color in at UV seams.
-void padAcrossSeams(QImage &paint, const QImage &coverage, const QRect &area, int iterations)
+// Grows written texels into texels no triangle covers, so that bilinear
+// filtering and mipmaps don't pull old color in at UV seams.
+// @p color is straight RGBA, @p weight has the write weight in r and the
+// UV coverage in g.
+void padAcrossSeams(QImage &color, QImage &weight, int iterations)
 {
-    const int w = paint.width();
-    const int h = paint.height();
-    const QRect bounds = area.adjusted(-iterations, -iterations, iterations, iterations) & QRect(0, 0, w, h);
+    const int w = color.width();
+    const int h = color.height();
 
     for (int it = 0; it < iterations; ++it) {
-        QImage src = paint.copy();
-        for (int y = bounds.top(); y <= bounds.bottom(); ++y) {
-            const uchar *cov = coverage.constScanLine(y);
-            uchar *dst = paint.scanLine(y);
-            for (int x = bounds.left(); x <= bounds.right(); ++x) {
-                if (cov[x * 4 + 3] || dst[x * 4 + 3]) continue; // covered or already painted
-                int best = -1;
-                int bestAlpha = 0;
+        const QImage srcColor = color.copy();
+        const QImage srcWeight = weight.copy();
+        for (int y = 0; y < h; ++y) {
+            uchar *wRow = weight.scanLine(y);
+            uchar *cRow = color.scanLine(y);
+            for (int x = 0; x < w; ++x) {
+                if (wRow[x * 4 + 1] || wRow[x * 4]) continue; // covered or already written
+                int bestX = -1, bestY = -1;
+                int bestWeight = 0;
                 for (int dy = -1; dy <= 1; ++dy) {
                     const int yy = y + dy;
                     if (yy < 0 || yy >= h) continue;
-                    const uchar *row = src.constScanLine(yy);
+                    const uchar *row = srcWeight.constScanLine(yy);
                     for (int dx = -1; dx <= 1; ++dx) {
                         const int xx = x + dx;
                         if (xx < 0 || xx >= w) continue;
-                        const int a = row[xx * 4 + 3];
-                        if (a > bestAlpha) {
-                            bestAlpha = a;
-                            best = yy * w + xx;
+                        if (row[xx * 4] > bestWeight) {
+                            bestWeight = row[xx * 4];
+                            bestX = xx;
+                            bestY = yy;
                         }
                     }
                 }
-                if (best >= 0) {
-                    const uchar *s = src.constScanLine(best / w) + (best % w) * 4;
-                    memcpy(dst + x * 4, s, 4);
+                if (bestX >= 0) {
+                    memcpy(cRow + x * 4, srcColor.constScanLine(bestY) + bestX * 4, 4);
+                    wRow[x * 4] = uchar(bestWeight);
                 }
             }
         }
@@ -999,23 +1278,37 @@ void padAcrossSeams(QImage &paint, const QImage &coverage, const QRect &area, in
 }
 } // namespace
 
-QImage Viewport3DWidget::bakeProjectionStroke(const QSize &textureSize, QRect *bbox)
+bool Viewport3DWidget::bakeProjection(const QRect &screenRect, const QSize &textureSize,
+                                      QImage *color, QImage *weight, QRect *textureRect)
 {
-    if (bbox) *bbox = QRect();
-    if (!m_projActive || textureSize.isEmpty()) return QImage();
+    *textureRect = QRect();
+    if (!m_projActive || textureSize.isEmpty()) return false;
+
+    const int padding = 4;
+    const QRect texRect = textureRectForScreenRect(screenRect, textureSize);
+    if (texRect.isEmpty()) return false;
+    const QRect readRect = texRect.adjusted(-padding, -padding, padding, padding) & QRect(QPoint(), textureSize);
 
     makeCurrent();
-    GLint maxSize = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxSize);
-    if (textureSize.width() > maxSize || textureSize.height() > maxSize) {
-        warnKrita << "Viewport3D: texture too large to bake on this GPU:" << textureSize << "max" << maxSize;
-        doneCurrent();
-        return QImage();
+    if (!m_bakeFbo || m_bakeFbo->size() != textureSize) {
+        GLint maxSize = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxSize);
+        if (textureSize.width() > maxSize || textureSize.height() > maxSize) {
+            warnKrita << "Viewport3D: texture too large to bake on this GPU:" << textureSize << "max" << maxSize;
+            doneCurrent();
+            return false;
+        }
+        m_bakeFbo.reset(new QOpenGLFramebufferObject(textureSize, QOpenGLFramebufferObject::NoAttachment,
+                                                     GL_TEXTURE_2D, GL_RGBA8));
     }
 
-    QOpenGLFramebufferObject fbo(textureSize, QOpenGLFramebufferObject::NoAttachment, GL_TEXTURE_2D, GL_RGBA8);
-    fbo.bind();
+    m_bakeFbo->bind();
     glViewport(0, 0, textureSize.width(), textureSize.height());
+    // GL rows are bottom-up (v = 0 first), image rows are top-down
+    const QRect glRect(readRect.x(), textureSize.height() - readRect.y() - readRect.height(),
+                       readRect.width(), readRect.height());
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(glRect.x(), glRect.y(), glRect.width(), glRect.height());
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
 
@@ -1026,10 +1319,13 @@ QImage Viewport3DWidget::bakeProjectionStroke(const QSize &textureSize, QRect *b
     m_bakeProgram->setUniformValue("uFar", m_strokeFar);
     m_bakeProgram->setUniformValue("uStrokeTex", 0);
     m_bakeProgram->setUniformValue("uDepthTex", 1);
+    m_bakeProgram->setUniformValue("uRefTex", 2);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_strokeTex);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, m_strokeDepthTex);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, m_refTex);
 
     QImage result[2];
     for (int pass = 0; pass < 2; ++pass) {
@@ -1037,44 +1333,30 @@ QImage Viewport3DWidget::bakeProjectionStroke(const QSize &textureSize, QRect *b
         glClear(GL_COLOR_BUFFER_BIT);
         m_bakeProgram->setUniformValue("uPass", pass);
         for (int i = 0; i < m_gpuMeshes.size(); ++i) {
-            if (!m_meshVisible[i] || !m_model.meshes[i].hasUVs) continue;
-            drawMesh(i);
+            if (isMeshPaintable(i)) drawMesh(i);
         }
-        result[pass] = QImage(textureSize, QImage::Format_RGBA8888);
+        result[pass] = QImage(readRect.size(), QImage::Format_RGBA8888);
         glPixelStorei(GL_PACK_ALIGNMENT, 4);
-        glReadPixels(0, 0, textureSize.width(), textureSize.height(), GL_RGBA, GL_UNSIGNED_BYTE, result[pass].bits());
+        glReadPixels(glRect.x(), glRect.y(), glRect.width(), glRect.height(), GL_RGBA, GL_UNSIGNED_BYTE,
+                     result[pass].bits());
     }
 
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, 0);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, 0);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, 0);
     m_bakeProgram->release();
-    fbo.release();
+    glDisable(GL_SCISSOR_TEST);
+    m_bakeFbo->release();
     doneCurrent();
 
-    // GL rows are bottom-up (v = 0 first), image rows are top-down
-    QImage paint = result[0].mirrored(false, true);
-    const QImage coverage = result[1].mirrored(false, true);
-
-    int x0 = textureSize.width(), y0 = textureSize.height(), x1 = -1, y1 = -1;
-    for (int y = 0; y < paint.height(); ++y) {
-        const uchar *row = paint.constScanLine(y);
-        for (int x = 0; x < paint.width(); ++x) {
-            if (row[x * 4 + 3]) {
-                x0 = qMin(x0, x); x1 = qMax(x1, x);
-                y0 = qMin(y0, y); y1 = qMax(y1, y);
-            }
-        }
-    }
-    if (x1 < 0) return QImage();
-
-    const int padding = 4;
-    QRect touched(QPoint(x0, y0), QPoint(x1, y1));
-    padAcrossSeams(paint, coverage, touched, padding);
-    touched = touched.adjusted(-padding, -padding, padding, padding) & paint.rect();
-    if (bbox) *bbox = touched;
-    return paint;
+    *color = result[0].mirrored(false, true);
+    *weight = result[1].mirrored(false, true);
+    padAcrossSeams(*color, *weight, padding);
+    *textureRect = readRect;
+    return true;
 }
 
 void Viewport3DWidget::endProjectionStroke()
@@ -1083,11 +1365,13 @@ void Viewport3DWidget::endProjectionStroke()
     if (m_glReady) {
         makeCurrent();
         if (m_strokeTex) glDeleteTextures(1, &m_strokeTex);
+        if (m_refTex) glDeleteTextures(1, &m_refTex);
         if (m_strokeDepthTex) glDeleteTextures(1, &m_strokeDepthTex);
         if (m_strokeDepthFbo) glDeleteFramebuffers(1, &m_strokeDepthFbo);
+        m_bakeFbo.reset();
         doneCurrent();
     }
-    m_strokeTex = m_strokeDepthTex = m_strokeDepthFbo = 0;
+    m_strokeTex = m_refTex = m_strokeDepthTex = m_strokeDepthFbo = 0;
     m_projActive = false;
     update();
 }
@@ -1105,6 +1389,7 @@ void Viewport3DWidget::setPaintingEnabled(bool enabled)
 {
     m_paintingEnabled = enabled;
     setCursor(enabled ? Qt::CrossCursor : Qt::ArrowCursor);
+    update();
 }
 
 namespace
@@ -1118,34 +1403,47 @@ KoPointerEvent *makePointerEvent(QEvent *event, const QPointF &imagePos)
 }
 } // namespace
 
-bool Viewport3DWidget::paintPress(const QPointF &pos, QEvent *event)
+bool Viewport3DWidget::paintablePosition(const QPointF &pos, QPointF *imagePos)
 {
-    if (!m_strokeController || !m_paintingEnabled || m_model.isEmpty()) return false;
+    const PickResult p = pick(pos);
+    return isMeshPaintable(p.mesh) && imagePosition(p, imagePos);
+}
 
+bool Viewport3DWidget::startStrokeAt(const QPointF &pos, QEvent *event)
+{
     if (m_strokeController->mode() == Viewport3DStrokeController::Projection) {
+        if (m_strokeController->isFinishing()) return false; // starts on a later move
         const QPointF screen = pos * devicePixelRatioF();
         QScopedPointer<KoPointerEvent> ev(makePointerEvent(event, screen));
-        m_strokeOnSurface = m_strokeController->beginProjection(ev.data(), screen);
-        return m_strokeOnSurface;
+        return m_strokeController->beginProjection(ev.data(), screen);
     }
 
     QPointF imagePos;
-    m_strokeOnSurface = false;
-    if (imagePosition(pick(pos), &imagePos)) {
-        QScopedPointer<KoPointerEvent> ev(makePointerEvent(event, imagePos));
-        m_strokeOnSurface = m_strokeController->begin(ev.data(), imagePos);
-        if (!m_strokeOnSurface) return false; // nothing paintable, fall back to navigation
-        m_lastStrokeImagePos = imagePos;
-    }
-    // pressing on empty space still starts a stroke gesture: it begins once
-    // the cursor reaches the model
+    if (!paintablePosition(pos, &imagePos)) return false;
+    QScopedPointer<KoPointerEvent> ev(makePointerEvent(event, imagePos));
+    if (!m_strokeController->begin(ev.data(), imagePos)) return false;
+    m_lastStrokeImagePos = imagePos;
+    return true;
+}
+
+bool Viewport3DWidget::paintPress(const QPointF &pos, QEvent *event)
+{
+    if (!m_strokeController || !m_paintingEnabled || m_model.isEmpty()) return false;
+    if (!m_strokeController->canPaint()) return false; // says why, falls back to navigation
+
+    m_strokeOnSurface = startStrokeAt(pos, event);
+    // Pressing on empty space, or while the previous stroke is still being
+    // applied, still starts a stroke gesture: painting begins on a later move.
     return true;
 }
 
 void Viewport3DWidget::paintMove(const QPointF &pos, QEvent *event)
 {
     if (m_strokeController->mode() == Viewport3DStrokeController::Projection) {
-        if (!m_strokeOnSurface) return;
+        if (!m_strokeOnSurface) {
+            m_strokeOnSurface = startStrokeAt(pos, event);
+            return;
+        }
         const QPointF screen = pos * devicePixelRatioF();
         QScopedPointer<KoPointerEvent> ev(makePointerEvent(event, screen));
         m_strokeController->move(ev.data(), screen);
@@ -1153,7 +1451,7 @@ void Viewport3DWidget::paintMove(const QPointF &pos, QEvent *event)
     }
 
     QPointF imagePos;
-    if (!imagePosition(pick(pos), &imagePos)) {
+    if (!paintablePosition(pos, &imagePos)) {
         // left the model: lift the brush
         if (m_strokeOnSurface) {
             m_strokeController->end();
@@ -1161,8 +1459,6 @@ void Viewport3DWidget::paintMove(const QPointF &pos, QEvent *event)
         }
         return;
     }
-
-    QScopedPointer<KoPointerEvent> ev(makePointerEvent(event, imagePos));
 
     // Crossing a UV seam jumps across the texture. Restart the stroke there
     // instead of drawing a line through unrelated texture islands.
@@ -1172,11 +1468,12 @@ void Viewport3DWidget::paintMove(const QPointF &pos, QEvent *event)
 
     if (!m_strokeOnSurface || jumped) {
         if (jumped) m_strokeController->end();
-        m_strokeOnSurface = m_strokeController->begin(ev.data(), imagePos);
+        m_strokeOnSurface = startStrokeAt(pos, event);
     } else {
+        QScopedPointer<KoPointerEvent> ev(makePointerEvent(event, imagePos));
         m_strokeController->move(ev.data(), imagePos);
+        m_lastStrokeImagePos = imagePos;
     }
-    m_lastStrokeImagePos = imagePos;
 }
 
 void Viewport3DWidget::paintRelease()
@@ -1188,129 +1485,295 @@ void Viewport3DWidget::paintRelease()
 }
 
 // ---------------------------------------------------------------------------
-// Input: LMB paints on the model (or orbits when painting is off),
-//        MMB or Alt+LMB orbit, Shift+MMB or RMB pan, wheel zoom,
-//        Ctrl+click selects the mesh under the cursor, F frames the model.
+// Input. Mouse and pen share the same handlers.
+//   Left drag / pen: paint (orbit when painting is off)
+//   Space + drag: orbit, Shift+Space + drag: pan, Ctrl+Space + drag: zoom
+//   Middle drag or Alt+left drag: orbit, Right drag, Shift+middle or Alt+middle: pan,
+//   Alt+right drag: zoom, wheel: zoom
+//   Ctrl+click: select mesh (Ctrl+click on empty space: paint all meshes)
+//   F: frame, Home: reset view, numpad 1/3/7 (+Ctrl): front/right/top (back/left/bottom),
+//   arrows: orbit in steps, +/-: zoom
 // ---------------------------------------------------------------------------
 
-void Viewport3DWidget::mousePressEvent(QMouseEvent *event)
+void Viewport3DWidget::pointerPress(const QPointF &pos, Qt::MouseButton button, Qt::KeyboardModifiers mods, QEvent *event)
 {
-    m_lastMousePos = event->pos();
-    m_pressPos = event->pos();
-    const bool alt = event->modifiers() & Qt::AltModifier;
-    const bool shift = event->modifiers() & Qt::ShiftModifier;
-    const bool ctrl = event->modifiers() & Qt::ControlModifier;
+    m_lastPointerPos = pos;
+    m_pressPos = pos;
+    const bool alt = mods & Qt::AltModifier;
+    const bool shift = mods & Qt::ShiftModifier;
+    const bool ctrl = mods & Qt::ControlModifier;
 
-    if (event->button() == Qt::MiddleButton || (event->button() == Qt::LeftButton && alt)) {
+    if (m_spaceHeld) {
+        m_drag = ctrl ? Drag::Zoom : shift ? Drag::Pan : Drag::Orbit;
+    } else if (alt) {
+        m_drag = button == Qt::RightButton ? Drag::Zoom : button == Qt::MiddleButton ? Drag::Pan : Drag::Orbit;
+    } else if (button == Qt::MiddleButton) {
         m_drag = shift ? Drag::Pan : Drag::Orbit;
-    } else if (event->button() == Qt::RightButton) {
+    } else if (button == Qt::RightButton) {
         m_drag = Drag::Pan;
-    } else if (event->button() == Qt::LeftButton) {
-        if (!ctrl && paintPress(event->localPos(), event)) {
+    } else if (button == Qt::LeftButton) {
+        if (!ctrl && paintPress(pos, event)) {
             m_drag = Drag::Paint;
         } else {
             m_drag = Drag::Click;
         }
     }
-    event->accept();
+    update(); // hides the brush outline while navigating
 }
 
-void Viewport3DWidget::mouseMoveEvent(QMouseEvent *event)
+void Viewport3DWidget::pointerMove(const QPointF &pos, QEvent *event)
 {
-    const QPoint delta = event->pos() - m_lastMousePos;
-    m_lastMousePos = event->pos();
+    const QPointF delta = pos - m_lastPointerPos;
+    m_lastPointerPos = pos;
+    m_hoverPos = pos;
+    m_outlineValid = false;
 
     if (m_drag == Drag::Paint) {
-        paintMove(event->localPos(), event);
-        event->accept();
+        paintMove(pos, event);
+        update();
         return;
     }
 
-    if (m_drag == Drag::Click && (event->pos() - m_pressPos).manhattanLength() > 4) {
+    if (m_drag == Drag::Click && (pos - m_pressPos).manhattanLength() > 4) {
         // left drag that is not painting orbits
         m_drag = Drag::Orbit;
     }
 
-    if (m_drag == Drag::Orbit) {
-        m_yaw -= delta.x() * 0.4f;
-        m_pitch = qBound(-89.0f, m_pitch + delta.y() * 0.4f, 89.0f);
-        viewChanged();
-    } else if (m_drag == Drag::Pan) {
+    switch (m_drag) {
+    case Drag::Orbit:
+        orbit(-delta.x() * 0.4f, delta.y() * 0.4f);
+        break;
+    case Drag::Pan: {
         const QMatrix4x4 inv = viewMatrix().inverted();
         const QVector3D right = inv.mapVector(QVector3D(1, 0, 0));
         const QVector3D up = inv.mapVector(QVector3D(0, 1, 0));
         const float scale = 2.0f * m_distance * qTan(qDegreesToRadians(22.5f)) / qMax(1, height());
-        m_target += (-delta.x() * right + delta.y() * up) * scale;
+        m_target += (float(-delta.x()) * right + float(delta.y()) * up) * scale;
         viewChanged();
-    }
-    event->accept();
-}
-
-void Viewport3DWidget::mouseReleaseEvent(QMouseEvent *event)
-{
-    if (m_drag == Drag::Paint) {
-        paintRelease();
-    } else if (m_drag == Drag::Click && event->button() == Qt::LeftButton) {
-        setSelectedMesh(pick(event->localPos()).mesh);
-    }
-    m_drag = Drag::None;
-    event->accept();
-}
-
-void Viewport3DWidget::tabletEvent(QTabletEvent *event)
-{
-    // Only the pen tip paints. Everything else (navigation with pen buttons)
-    // goes through the synthesized mouse events.
-    switch (event->type()) {
-    case QEvent::TabletPress:
-        if (event->button() == Qt::LeftButton && !(event->modifiers() & (Qt::AltModifier | Qt::ControlModifier))
-                && paintPress(event->posF(), event)) {
-            m_tabletDown = true;
-            m_drag = Drag::Paint;
-            event->accept();
-            return;
-        }
         break;
-    case QEvent::TabletMove:
-        if (m_tabletDown) {
-            paintMove(event->posF(), event);
-            event->accept();
-            return;
-        }
+    }
+    case Drag::Zoom:
+        zoom(float(qPow(1.008, delta.y() - delta.x())));
         break;
-    case QEvent::TabletRelease:
-        if (m_tabletDown) {
-            paintRelease();
-            m_tabletDown = false;
-            m_drag = Drag::None;
-            event->accept();
-            return;
-        }
+    case Drag::None:
+        if (m_paintingEnabled) update(); // brush outline follows the cursor
         break;
     default:
         break;
     }
-    event->ignore();
+}
+
+void Viewport3DWidget::pointerRelease(const QPointF &pos, Qt::MouseButton button)
+{
+    if (m_drag == Drag::Paint) {
+        paintRelease();
+    } else if (m_drag == Drag::Click && button == Qt::LeftButton) {
+        setSelectedMesh(pick(pos).mesh);
+    }
+    m_drag = Drag::None;
+    update();
+}
+
+void Viewport3DWidget::orbit(float yawDelta, float pitchDelta)
+{
+    if (m_projActive) return; // the camera is frozen while a stroke is projected
+    m_yaw += yawDelta;
+    m_pitch = qBound(-89.0f, m_pitch + pitchDelta, 89.0f);
+    viewChanged();
+}
+
+void Viewport3DWidget::zoom(float factor)
+{
+    if (m_projActive) return;
+    m_distance = qBound(m_sceneRadius * 0.05f, m_distance * factor, m_sceneRadius * 50.0f);
+    viewChanged();
+}
+
+void Viewport3DWidget::setView(float yaw, float pitch)
+{
+    if (m_projActive) return;
+    m_yaw = yaw;
+    m_pitch = pitch;
+    viewChanged();
+}
+
+bool Viewport3DWidget::ignoreMouseEvent(QMouseEvent *event) const
+{
+    // A pen sends tablet events and, depending on the driver, mouse events
+    // for the same contact too. Those must not start a second gesture.
+    if (m_tabletDown) return true;
+    return event->source() != Qt::MouseEventNotSynthesized && m_tabletReleaseTimer.isValid()
+            && m_tabletReleaseTimer.elapsed() < 150 && event->type() != QEvent::MouseMove;
+}
+
+void Viewport3DWidget::mousePressEvent(QMouseEvent *event)
+{
+    event->accept();
+    if (ignoreMouseEvent(event) || m_drag != Drag::None) return;
+    pointerPress(event->localPos(), event->button(), event->modifiers(), event);
+}
+
+void Viewport3DWidget::mouseMoveEvent(QMouseEvent *event)
+{
+    event->accept();
+    if (ignoreMouseEvent(event)) return;
+    pointerMove(event->localPos(), event);
+}
+
+void Viewport3DWidget::mouseReleaseEvent(QMouseEvent *event)
+{
+    event->accept();
+    if (ignoreMouseEvent(event) || m_drag == Drag::None) return;
+    pointerRelease(event->localPos(), event->button());
+}
+
+void Viewport3DWidget::tabletEvent(QTabletEvent *event)
+{
+    event->accept();
+    switch (event->type()) {
+    case QEvent::TabletPress:
+        if (m_tabletDown) return;
+        m_tabletDown = true;
+        if (m_drag == Drag::Paint) {
+            // the driver sent a mouse press first: keep that stroke, the pen
+            // takes over from here (with pressure)
+            return;
+        }
+        if (m_drag == Drag::None) {
+            pointerPress(event->posF(), event->button(), event->modifiers(), event);
+        }
+        return;
+    case QEvent::TabletMove:
+        if (m_tabletDown) {
+            pointerMove(event->posF(), event);
+        } else {
+            m_hoverPos = event->posF(); // hovering pen
+            m_outlineValid = false;
+            if (m_paintingEnabled) update();
+        }
+        return;
+    case QEvent::TabletRelease:
+        if (!m_tabletDown) return;
+        m_tabletDown = false;
+        m_tabletReleaseTimer.start();
+        pointerRelease(event->posF(), event->button());
+        return;
+    default:
+        event->ignore();
+        break;
+    }
 }
 
 void Viewport3DWidget::wheelEvent(QWheelEvent *event)
 {
-    if (m_projActive) { // the camera is frozen while a stroke is projected
-        event->accept();
-        return;
-    }
-    const float steps = event->angleDelta().y() / 120.0f;
-    m_distance = qBound(m_sceneRadius * 0.05f, m_distance * float(qPow(0.85f, steps)), m_sceneRadius * 50.0f);
-    viewChanged();
     event->accept();
+    const float steps = event->angleDelta().y() / 120.0f;
+    zoom(float(qPow(0.85f, steps)));
+}
+
+bool Viewport3DWidget::handlesKey(QKeyEvent *event) const
+{
+    switch (event->key()) {
+    case Qt::Key_Space:
+    case Qt::Key_F:
+    case Qt::Key_Home:
+    case Qt::Key_Left:
+    case Qt::Key_Right:
+    case Qt::Key_Up:
+    case Qt::Key_Down:
+    case Qt::Key_Plus:
+    case Qt::Key_Minus:
+    case Qt::Key_Equal:
+        return true;
+    case Qt::Key_1:
+    case Qt::Key_3:
+    case Qt::Key_7:
+        return event->modifiers() & Qt::KeypadModifier;
+    default:
+        return false;
+    }
+}
+
+bool Viewport3DWidget::event(QEvent *event)
+{
+    if (event->type() == QEvent::ShortcutOverride) {
+        // keep Krita's own shortcuts from taking the viewport's keys
+        QKeyEvent *key = static_cast<QKeyEvent*>(event);
+        if (handlesKey(key)) {
+            event->accept();
+            return true;
+        }
+    }
+    return QOpenGLWidget::event(event);
+}
+
+void Viewport3DWidget::enterEvent(QEvent *event)
+{
+    QOpenGLWidget::enterEvent(event);
+    // keyboard navigation works while hovering, like on the 2D canvas
+    if (window()->isActiveWindow()) setFocus(Qt::MouseFocusReason);
+}
+
+void Viewport3DWidget::leaveEvent(QEvent *event)
+{
+    QOpenGLWidget::leaveEvent(event);
+    m_hoverPos = QPointF(-1, -1);
+    update();
 }
 
 void Viewport3DWidget::keyPressEvent(QKeyEvent *event)
 {
-    if (event->key() == Qt::Key_F) {
+    const bool ctrl = event->modifiers() & Qt::ControlModifier;
+    if (!handlesKey(event)) {
+        QOpenGLWidget::keyPressEvent(event);
+        return;
+    }
+    switch (event->key()) {
+    case Qt::Key_Space:
+        if (!event->isAutoRepeat()) {
+            m_spaceHeld = true;
+            setCursor(Qt::SizeAllCursor);
+        }
+        break;
+    case Qt::Key_F:
         frameAll();
+        break;
+    case Qt::Key_Home:
+        resetView();
+        break;
+    case Qt::Key_Left:  orbit(15.0f, 0.0f); break;
+    case Qt::Key_Right: orbit(-15.0f, 0.0f); break;
+    case Qt::Key_Up:    orbit(0.0f, 15.0f); break;
+    case Qt::Key_Down:  orbit(0.0f, -15.0f); break;
+    case Qt::Key_Plus:
+    case Qt::Key_Equal: zoom(0.85f); break;
+    case Qt::Key_Minus: zoom(1.0f / 0.85f); break;
+    case Qt::Key_1: setView(ctrl ? 180.0f : 0.0f, 0.0f); break;   // front / back
+    case Qt::Key_3: setView(ctrl ? -90.0f : 90.0f, 0.0f); break;  // right / left
+    case Qt::Key_7: setView(m_yaw, ctrl ? -89.0f : 89.0f); break; // top / bottom
+    default:
+        QOpenGLWidget::keyPressEvent(event);
+        return;
+    }
+    event->accept();
+}
+
+void Viewport3DWidget::keyReleaseEvent(QKeyEvent *event)
+{
+    if (event->key() == Qt::Key_Space && !event->isAutoRepeat()) {
+        m_spaceHeld = false;
+        setCursor(m_paintingEnabled ? Qt::CrossCursor : Qt::ArrowCursor);
         event->accept();
         return;
     }
-    QOpenGLWidget::keyPressEvent(event);
+    QOpenGLWidget::keyReleaseEvent(event);
+}
+
+void Viewport3DWidget::focusOutEvent(QFocusEvent *event)
+{
+    QOpenGLWidget::focusOutEvent(event);
+    if (m_spaceHeld) {
+        m_spaceHeld = false;
+        setCursor(m_paintingEnabled ? Qt::CrossCursor : Qt::ArrowCursor);
+    }
 }

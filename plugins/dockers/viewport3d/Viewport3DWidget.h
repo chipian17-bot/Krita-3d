@@ -11,6 +11,7 @@
 #include <QOpenGLWidget>
 #include <QMatrix4x4>
 #include <QPointer>
+#include <QElapsedTimer>
 #include <QImage>
 #include <QRect>
 #include <QScopedPointer>
@@ -74,20 +75,36 @@ public:
     /// Image pixel position of a pick result, if the mesh has UVs and an image is set.
     bool imagePosition(const PickResult &pick, QPointF *imagePos) const;
 
+    /// Strokes land on the selected mesh only, or on every visible mesh when none is selected.
+    bool isMeshPaintable(int index) const;
+    /// Name of the mesh strokes land on, empty when all visible meshes take paint.
+    QString paintTargetName() const;
+    /// Screen (device) pixels per texture pixel on the surface under a device position, 0 if none.
+    qreal devicePixelsPerTexel(const QPointF &devicePos);
+
     // --- projection painting -------------------------------------------
-    // The brush paints into a screen-sized buffer. While the stroke runs the
-    // buffer is shown on the model directly; at the end it is projected
-    // through the mesh into texture space.
+    // The brush paints into a screen-sized buffer that starts out as the
+    // active layer seen through the camera. While the stroke runs, the
+    // changed part of the buffer is projected back through the mesh into
+    // texture space and written to the layer.
 
     /// Size in device pixels of the screen buffer strokes are painted into.
     QSize strokeBufferSize() const;
-    /// Freezes the camera, captures scene depth and allocates the stroke buffer.
-    bool beginProjectionStroke();
+    /// Updates the copy of the active layer used as the stroke background.
+    /// @p image covers the area at @p offset of a layer of @p size.
+    void updateLayerTexture(const QImage &image, const QPoint &offset, const QSize &size);
+    /// Freezes the camera, captures scene depth and renders the layer as the
+    /// camera sees it into @p background (straight RGBA, rows top-down).
+    bool beginProjectionStroke(QImage *background);
+    /// The stroke buffer's starting content, as it will come back from updateProjectionStroke().
+    void setProjectionReference(const QImage &image);
     /// Uploads part of the stroke buffer. @p image is straight-alpha RGBA, covering @p rect.
     void updateProjectionStroke(const QImage &image, const QRect &rect);
-    /// Projects the stroke buffer into a texture of @p textureSize (image orientation,
-    /// straight alpha, padded across UV seams). @p bbox receives the touched area.
-    QImage bakeProjectionStroke(const QSize &textureSize, QRect *bbox);
+    /// Projects the part of the stroke buffer under @p screenRect into texture space.
+    /// @p color: straight RGBA; @p weight: write weight in red; both cover @p textureRect
+    /// of a texture of @p textureSize, in image orientation.
+    bool bakeProjection(const QRect &screenRect, const QSize &textureSize,
+                        QImage *color, QImage *weight, QRect *textureRect);
     void endProjectionStroke();
     bool isProjectionStrokeActive() const { return m_projActive; }
 
@@ -98,6 +115,7 @@ public:
 
 public Q_SLOTS:
     void frameAll();
+    void resetView();
 
 Q_SIGNALS:
     void selectedMeshChanged(int index);
@@ -112,6 +130,11 @@ protected:
     void mouseReleaseEvent(QMouseEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
+    void keyReleaseEvent(QKeyEvent *event) override;
+    void focusOutEvent(QFocusEvent *event) override;
+    void enterEvent(QEvent *event) override;
+    void leaveEvent(QEvent *event) override;
+    bool event(QEvent *event) override;
     void tabletEvent(QTabletEvent *event) override;
     void showEvent(QShowEvent *event) override;
 
@@ -134,8 +157,25 @@ private:
     void drawMesh(int index);
     void viewChanged();
     void renderPickCache();
+    void paintOverlay();
+    void updateBrushOutline();
+    QRect textureRectForScreenRect(const QRect &screenRect, const QSize &textureSize) const;
+
+    // navigation
+    void orbit(float yawDelta, float pitchDelta);
+    void zoom(float factor);
+    void setView(float yaw, float pitch);
+    bool handlesKey(QKeyEvent *event) const;
+
+    // pointer input shared by mouse and pen
+    bool ignoreMouseEvent(QMouseEvent *event) const;
+    void pointerPress(const QPointF &pos, Qt::MouseButton button, Qt::KeyboardModifiers mods, QEvent *event);
+    void pointerMove(const QPointF &pos, QEvent *event);
+    void pointerRelease(const QPointF &pos, Qt::MouseButton button);
 
     // painting
+    bool paintablePosition(const QPointF &pos, QPointF *imagePos);
+    bool startStrokeAt(const QPointF &pos, QEvent *event);
     bool paintPress(const QPointF &pos, QEvent *event);
     void paintMove(const QPointF &pos, QEvent *event);
     void paintRelease();
@@ -159,11 +199,13 @@ private:
     QScopedPointer<QOpenGLShaderProgram> m_depthProgram;
     QScopedPointer<QOpenGLShaderProgram> m_pickProgram;
     QScopedPointer<QOpenGLShaderProgram> m_bakeProgram;
+    QScopedPointer<QOpenGLShaderProgram> m_backgroundProgram;
     bool m_glReady {false};
 
     // shadow map
     GLuint m_shadowFbo {0};
     GLuint m_shadowTex {0};
+    bool m_shadowDirty {true};
     static constexpr int ShadowMapSize = 2048;
 
     // document texture
@@ -173,6 +215,11 @@ private:
     QRect m_pendingTextureRect;
     bool m_textureNeedsRealloc {false};
     QTimer m_textureTimer;
+    QTimer m_mipmapTimer;
+
+    // copy of the active layer, background of projection strokes
+    GLuint m_layerTex {0};
+    QSize m_layerTexSize;
 
     // camera (orbit)
     QVector3D m_target;
@@ -182,10 +229,15 @@ private:
     float m_sceneRadius {1.0f};
 
     // interaction
-    enum class Drag { None, Orbit, Pan, Click, Paint };
+    enum class Drag { None, Orbit, Pan, Zoom, Click, Paint };
     Drag m_drag {Drag::None};
-    QPoint m_lastMousePos;
-    QPoint m_pressPos;
+    QPointF m_lastPointerPos;
+    QPointF m_pressPos;
+    QPointF m_hoverPos {-1, -1};
+    bool m_spaceHeld {false};
+    bool m_outlineValid {false};
+    qreal m_outlineDiameter {0.0};
+    QElapsedTimer m_tabletReleaseTimer;
 
     // pick buffers, re-rendered only when the view changes
     bool m_pickCacheValid {false};
@@ -201,6 +253,8 @@ private:
     // projection stroke
     bool m_projActive {false};
     GLuint m_strokeTex {0};
+    GLuint m_refTex {0};
+    QScopedPointer<QOpenGLFramebufferObject> m_bakeFbo;
     GLuint m_strokeDepthTex {0};
     GLuint m_strokeDepthFbo {0};
     QSize m_strokeSize;

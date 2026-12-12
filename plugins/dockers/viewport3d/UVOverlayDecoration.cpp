@@ -8,6 +8,8 @@
 
 #include <QSet>
 #include <QPainter>
+#include <QPaintDevice>
+#include <QtMath>
 
 #include <kis_canvas2.h>
 #include <kis_coordinates_converter.h>
@@ -81,24 +83,40 @@ void UVOverlayDecoration::drawDecoration(QPainter &gc, const QRectF &updateArea,
     uvToImage.translate(bounds.x(), bounds.y() + bounds.height());
     uvToImage.scale(bounds.width(), -bounds.height());
 
+    const QTransform transform = uvToImage * converter->imageToWidgetTransform();
+    const qreal dpr = gc.device()->devicePixelRatioF();
+    const QSize size(qCeil(gc.device()->width() * dpr), qCeil(gc.device()->height() * dpr));
+
+    if (m_cache.size() != size || m_cacheTransform != transform || m_cacheGeneration != m_data->generation) {
+        m_cache = QImage(size, QImage::Format_ARGB32_Premultiplied);
+        m_cache.setDevicePixelRatio(dpr);
+        m_cache.fill(Qt::transparent);
+        m_cacheTransform = transform;
+        m_cacheGeneration = m_data->generation;
+
+        QPainter p(&m_cache);
+        p.setTransform(transform);
+        p.setRenderHint(QPainter::Antialiasing, true);
+
+        // cyan and orange read on both light and dark textures; width 0 = cosmetic
+        const QPen pen(QColor(0, 170, 255, 150), 0);
+        const QPen selectedPen(QColor(255, 140, 0, 230), 0);
+
+        for (int i = 0; i < m_data->meshEdges.size(); ++i) {
+            if (i >= m_data->meshVisible.size() || !m_data->meshVisible[i] || i == m_data->selectedMesh) continue;
+            p.setPen(pen);
+            p.drawLines(m_data->meshEdges[i]);
+        }
+        // the selected mesh goes on top
+        const int sel = m_data->selectedMesh;
+        if (sel >= 0 && sel < m_data->meshEdges.size() && sel < m_data->meshVisible.size() && m_data->meshVisible[sel]) {
+            p.setPen(selectedPen);
+            p.drawLines(m_data->meshEdges[sel]);
+        }
+    }
+
     gc.save();
-    gc.setTransform(uvToImage * converter->imageToWidgetTransform());
-    gc.setRenderHint(QPainter::Antialiasing, true);
-
-    // cyan and orange read on both light and dark textures; width 0 = cosmetic
-    QPen pen(QColor(0, 170, 255, 150), 0);
-    QPen selectedPen(QColor(255, 140, 0, 230), 0);
-
-    for (int i = 0; i < m_data->meshEdges.size(); ++i) {
-        if (i >= m_data->meshVisible.size() || !m_data->meshVisible[i] || i == m_data->selectedMesh) continue;
-        gc.setPen(pen);
-        gc.drawLines(m_data->meshEdges[i]);
-    }
-    // the selected mesh goes on top
-    const int sel = m_data->selectedMesh;
-    if (sel >= 0 && sel < m_data->meshEdges.size() && sel < m_data->meshVisible.size() && m_data->meshVisible[sel]) {
-        gc.setPen(selectedPen);
-        gc.drawLines(m_data->meshEdges[sel]);
-    }
+    gc.resetTransform();
+    gc.drawImage(QPointF(0, 0), m_cache);
     gc.restore();
 }

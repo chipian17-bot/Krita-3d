@@ -13,25 +13,44 @@ undo work as usual.
    STL and anything else Assimp reads). The model needs UVs to be painted.
 4. Paint on the model with the left mouse button or the pen.
 
+Strokes land on the **selected mesh** only (its name is shown in the top left
+corner of the viewport). With nothing selected, all visible meshes take paint.
+Select a mesh with Ctrl+click or in the mesh list; *Select none* or Ctrl+click
+on empty space goes back to all meshes.
+
 | Input | Action |
 |---|---|
-| Left drag / pen | paint on the model (toggle with the brush button) |
-| Middle drag, Alt+left drag | orbit |
-| Right drag, Shift+middle drag | pan |
-| Wheel | zoom |
-| Ctrl+click | select the mesh under the cursor |
-| F | frame the model |
+| Left drag / pen | paint (toggle with the brush button) |
+| Space + drag | orbit |
+| Shift+Space + drag | pan |
+| Ctrl+Space + drag | zoom |
+| Middle drag, Alt + left drag | orbit |
+| Right drag, Shift + middle drag, Alt + middle drag | pan |
+| Alt + right drag, wheel | zoom |
+| Ctrl+click | select the mesh under the cursor (empty space: deselect) |
+| F / Home | frame the model / reset the view |
+| Arrow keys, + / - | orbit in steps, zoom |
+| Numpad 1 / 3 / 7 | front / right / top view (with Ctrl: back / left / bottom) |
+
+The keys work while the cursor is over the viewport. The pen's side buttons
+act like the middle and right mouse buttons. The **?** button shows this list.
 
 Paint modes:
 
-- **Projection** (default): the brush paints in screen space, like on the 2D
-  canvas, and the stroke is projected onto the model when you lift the pen.
-  Brushes keep their shape on the surface and strokes cross UV seams. Brush
-  size is in screen pixels, so a bigger 3D Viewport gives finer detail. The
-  camera is frozen while a stroke is in progress. The whole stroke is one
-  undo step and uses the preset's blending mode, the selection and alpha lock.
-- **UV space**: dabs are placed directly in the texture. Faster feedback on
-  the 2D canvas, but dabs stretch with the UV layout and stop at seams.
+- **Projection** (default): the brush paints in screen space, exactly like on
+  the 2D canvas, over the active layer as the camera sees it. Blending modes,
+  color mixing and smudging work on the real layer content, and the stroke
+  shows up on the model and on the 2D canvas while you paint. Brushes keep
+  their shape on the surface and strokes cross UV seams. The camera is frozen
+  while a stroke is in progress. The whole stroke is one undo step and
+  respects the selection and alpha lock.
+- **UV space**: dabs are placed directly in the texture. Dabs stretch with the
+  UV layout and stop at seams.
+
+**Brush size lock** (the button next to the paint mode, on by default): the
+brush size is measured in texture pixels, so a 40 px brush covers the same
+area of the model however far you zoom in or out. Turn it off to measure the
+size in screen pixels instead. The circle under the cursor shows the size.
 
 View modes: **Lit** (one light with shadows), **Flat**, **Wireframe**,
 **Unlit** (texture only). The mesh list shows and hides meshes; *Isolate
@@ -40,7 +59,6 @@ on the 2D canvas (the selected mesh is drawn in orange).
 
 ## Known limits
 
-- In projection mode the 2D canvas updates when the stroke ends, not during it.
 - Projection goes through 8-bit sRGB, so 16-bit and float documents lose
   some precision in painted areas.
 - The model is not saved with the document yet.

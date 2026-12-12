@@ -22,17 +22,19 @@ class KoPointerEvent;
 class KisPaintingInformationBuilder;
 class KisToolFreehandHelper;
 class Viewport3DWidget;
+class Viewport3DLiveProjectionStrategy;
 
 /**
  * Turns pointer events on the 3D model into Krita freehand strokes.
  *
  * Projection mode (default): the brush paints into a hidden, screen-sized
- * Krita image with the user's preset, exactly as it would on the 2D canvas.
- * The viewport shows that buffer on the model while the stroke runs. When the
- * stroke ends the buffer is projected through the mesh into texture space and
- * composited onto the active layer in one undoable step, using the preset's
- * blending mode, the selection and alpha lock. Brushes keep their on-screen
- * shape and strokes cross UV seams.
+ * Krita image that starts out as the active layer seen through the camera,
+ * using the user's preset, blending mode and alpha lock exactly as on the 2D
+ * canvas, so color mixing and smudging pick up the real layer. While the
+ * stroke runs, the changed part of that buffer is projected through the mesh
+ * into texture space and written to the layer, so the stroke appears on the
+ * model and on the 2D canvas as it is painted. The whole stroke is one undo
+ * step. Brushes keep their shape across UV seams.
  *
  * UV mode: each event is resolved to a texture pixel and painted there
  * directly. Dabs follow the UV layout, so they stretch with it.
@@ -52,6 +54,13 @@ public:
     Mode mode() const { return m_mode; }
     void setMode(Mode mode);
 
+    /// Projection mode: keep the brush size in texture pixels, whatever the zoom.
+    bool lockBrushSize() const { return m_lockBrushSize; }
+    void setLockBrushSize(bool lock) { m_lockBrushSize = lock; }
+
+    /// False, with a message to the user, when there is no layer to paint on.
+    bool canPaint();
+
     /// UV mode: starts a stroke at an image pixel. False when there is nothing to paint on.
     bool begin(KoPointerEvent *event, const QPointF &imagePos);
     /// Projection mode: starts a stroke at a viewport position in device pixels.
@@ -63,19 +72,28 @@ public:
     /// True while a finished projection stroke is still being rendered and applied.
     bool isFinishing() const { return m_finishing; }
 
+    /// Diameter in device pixels the brush covers at a viewport position, 0 if unknown.
+    qreal brushOutlineDiameter(const QPointF &devicePos);
+
 private Q_SLOTS:
+    void slotImageUpdated(const QRect &rect);
     void slotBufferUpdated(const QRect &rect);
     void slotFlushBuffer();
     void slotPollBufferDone();
 
 private:
-    bool targetNode(KisImageWSP *image, KisNodeSP *node) const;
+    bool targetNode(KisImageWSP *image, KisNodeSP *node, bool quiet = false) const;
+    qreal presetSize() const;
+    qreal sizeScaleAt(const QPointF &devicePos) const;
+    void syncLayerTexture(KisImageSP image, KisNodeSP node);
+    void writeBack(const QRect &screenRect);
     void finishProjection();
     void applyProjection();
 
     QPointer<KisCanvas2> m_canvas;
     QPointer<Viewport3DWidget> m_viewport;
     Mode m_mode {Projection};
+    bool m_lockBrushSize {true};
 
     QScopedPointer<KisPaintingInformationBuilder> m_infoBuilder;
     QScopedPointer<KisToolFreehandHelper> m_helper;           // UV mode, paints on the layer
@@ -83,13 +101,17 @@ private:
     bool m_active {false};
     bool m_projecting {false};
 
+    // the viewport's copy of the active layer
+    KisNodeWSP m_layerTextureNode;
+    QSize m_layerTextureSize;
+    QRect m_layerTextureDirty;
+
     // projection stroke state
     KisImageSP m_bufferImage;
     KisNodeSP m_bufferLayer;
-    KisNodeSP m_targetNode;
-    QString m_targetCompositeOp;
-    KisSelectionSP m_targetSelection;
-    QBitArray m_targetChannelFlags;
+    KisImageWSP m_targetImage;
+    KisStrokeId m_liveStroke;
+    Viewport3DLiveProjectionStrategy *m_liveStrategy {nullptr};
     QRect m_pendingBufferRect;
     QTimer m_bufferTimer;
     QTimer m_finishTimer;

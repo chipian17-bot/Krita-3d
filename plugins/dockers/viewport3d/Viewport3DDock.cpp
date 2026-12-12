@@ -16,6 +16,7 @@
 #include <QMessageBox>
 #include <QSplitter>
 #include <QToolButton>
+#include <QToolTip>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
@@ -71,10 +72,30 @@ Viewport3DDock::Viewport3DDock()
     paintModeCombo->addItem(i18n("UV space"), int(Viewport3DStrokeController::UVSpace));
     paintModeCombo->setToolTip(i18n("Projection: brushes keep their on-screen shape and cross UV seams. "
                                      "UV space: dabs are placed directly in the texture."));
-    connect(paintModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, paintModeCombo](int index) {
-        m_strokeController->setMode(Viewport3DStrokeController::Mode(paintModeCombo->itemData(index).toInt()));
-    });
     bar->addWidget(paintModeCombo);
+
+    QToolButton *lockSizeButton = new QToolButton(page);
+    lockSizeButton->setIcon(KisIconUtils::loadIcon("brush-size-increase"));
+    lockSizeButton->setToolTip(i18n("Keep the brush size on the model: the size is measured in texture pixels, "
+                                    "so zooming the view doesn't change how big the stroke is on the surface. "
+                                    "Off: the size is in screen pixels."));
+    lockSizeButton->setCheckable(true);
+    lockSizeButton->setChecked(m_strokeController->lockBrushSize());
+    lockSizeButton->setAutoRaise(true);
+    connect(lockSizeButton, &QToolButton::toggled, this, [this](bool on) {
+        m_strokeController->setLockBrushSize(on);
+        m_viewport->update();
+    });
+    bar->addWidget(lockSizeButton);
+
+    connect(paintModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this, paintModeCombo, lockSizeButton](int index) {
+        const auto mode = Viewport3DStrokeController::Mode(paintModeCombo->itemData(index).toInt());
+        m_strokeController->setMode(mode);
+        // UV space strokes are always sized in texture pixels
+        lockSizeButton->setEnabled(mode == Viewport3DStrokeController::Projection);
+        m_viewport->update();
+    });
 
     QToolButton *uvButton = new QToolButton(page);
     uvButton->setText(i18nc("short for UV layout overlay", "UV"));
@@ -91,6 +112,22 @@ Viewport3DDock::Viewport3DDock()
     frameButton->setAutoRaise(true);
     bar->addWidget(frameButton);
 
+    QToolButton *helpButton = new QToolButton(page);
+    helpButton->setText(QStringLiteral("?"));
+    helpButton->setAutoRaise(true);
+    helpButton->setToolTip(i18n("<p><b>Left drag / pen:</b> paint on the selected mesh (all visible meshes if none is selected)<br/>"
+                                "<b>Space + drag:</b> orbit &nbsp; <b>Shift+Space + drag:</b> pan &nbsp; <b>Ctrl+Space + drag:</b> zoom<br/>"
+                                "<b>Middle drag</b> or <b>Alt + left drag:</b> orbit<br/>"
+                                "<b>Right drag, Shift + middle drag</b> or <b>Alt + middle drag:</b> pan<br/>"
+                                "<b>Alt + right drag</b> or <b>wheel:</b> zoom<br/>"
+                                "<b>Ctrl+click:</b> select mesh (on empty space: deselect)<br/>"
+                                "<b>F:</b> frame &nbsp; <b>Home:</b> reset view &nbsp; <b>Arrows:</b> orbit &nbsp; <b>+/-:</b> zoom<br/>"
+                                "<b>Numpad 1 / 3 / 7:</b> front / right / top (with Ctrl: back / left / bottom)</p>"));
+    connect(helpButton, &QToolButton::clicked, this, [helpButton]() {
+        QToolTip::showText(helpButton->mapToGlobal(QPoint(0, helpButton->height())), helpButton->toolTip(), helpButton);
+    });
+    bar->addWidget(helpButton);
+
     m_statusLabel = new QLabel(page);
     m_statusLabel->setTextFormat(Qt::PlainText);
     m_statusLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
@@ -101,8 +138,6 @@ Viewport3DDock::Viewport3DDock()
     QSplitter *splitter = new QSplitter(Qt::Vertical, page);
 
     m_viewport = new Viewport3DWidget(splitter);
-    m_viewport->setToolTip(i18n("Left drag: paint. Middle drag or Alt+drag: orbit. Right drag or Shift+middle drag: pan. "
-                                "Wheel: zoom. Ctrl+click: select mesh. F: frame model."));
     m_viewport->setStrokeController(m_strokeController.data());
     m_strokeController->setViewport(m_viewport);
     m_viewport->setPaintingEnabled(true);
@@ -131,8 +166,13 @@ Viewport3DDock::Viewport3DDock()
     QToolButton *isolate = new QToolButton(listPage);
     isolate->setText(i18n("Isolate selected"));
     connect(isolate, SIGNAL(clicked()), SLOT(slotIsolateSelected()));
+    QToolButton *selectNone = new QToolButton(listPage);
+    selectNone->setText(i18n("Select none"));
+    selectNone->setToolTip(i18n("Paint on all visible meshes"));
+    connect(selectNone, &QToolButton::clicked, this, [this]() { m_viewport->setSelectedMesh(-1); });
     listBar->addWidget(showAll);
     listBar->addWidget(isolate);
+    listBar->addWidget(selectNone);
     listBar->addStretch(1);
     listLayout->addLayout(listBar);
 
@@ -181,6 +221,7 @@ void Viewport3DDock::syncOverlay()
         m_uvOverlay->meshVisible[i] = m_viewport->isMeshVisible(i);
     }
     m_uvOverlay->selectedMesh = m_viewport->selectedMesh();
+    m_uvOverlay->generation++;
     if (m_canvas) {
         m_canvas->updateCanvas();
     }

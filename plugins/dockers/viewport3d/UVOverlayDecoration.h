@@ -7,7 +7,9 @@
 #ifndef VIEWPORT3D_UV_OVERLAY_DECORATION_H
 #define VIEWPORT3D_UV_OVERLAY_DECORATION_H
 
+#include <QImage>
 #include <QLineF>
+#include <QTransform>
 #include <QSharedPointer>
 #include <QVector>
 
@@ -25,6 +27,7 @@ struct UVOverlayData
     QVector<bool> meshVisible;
     int selectedMesh {-1};
     bool enabled {true};
+    int generation {0}; ///< bumped whenever anything above changes
 
     void setModel(const Viewport3DModel &model);
 };
@@ -46,6 +49,12 @@ protected:
 
 private:
     UVOverlayDataSP m_data;
+
+    // The edges are drawn once into an image and reused until the view or
+    // the data changes: the canvas repaints on every cursor move.
+    QImage m_cache;
+    QTransform m_cacheTransform;
+    int m_cacheGeneration {-1};
 };
 
 #endif
