@@ -26,6 +26,7 @@ struct UVOverlayData
     QVector<QVector<QLineF>> meshEdges;
     QVector<bool> meshVisible;
     int selectedMesh {-1};
+    QVector<int> selectedMeshes;
     bool enabled {true};
     int generation {0}; ///< bumped whenever anything above changes
 

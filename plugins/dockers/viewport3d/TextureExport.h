@@ -27,6 +27,10 @@ QImage uvCoverage(const Viewport3DModel &model, const QVector<bool> &include, co
 /// Grows the covered area of @p image by @p pixels, each new ring taking the
 /// average color of its covered neighbours. Pixels further out are kept.
 void dilate(QImage &image, const QImage &coverage, int pixels);
+
+/// Tangent-space normal map (OpenGL convention, green up) from a height map's
+/// gray value. @p strength scales the slopes.
+QImage normalFromHeight(const QImage &height, float strength);
 }
 
 #endif

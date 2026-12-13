@@ -100,6 +100,11 @@ QByteArray serializeView(const View &view)
     o["uvOverlay"] = view.uvOverlay;
     o["activeTextureSet"] = view.activeTextureSet;
     o["activeMap"] = view.activeMap;
+    o["activeMapName"] = view.activeMapName;
+    QJsonArray sets;
+    for (const QString &set : view.meshSets) sets.append(set);
+    o["meshSets"] = sets;
+    o["bumpStrength"] = view.bumpStrength;
     o["display"] = view.display;
     o["orthographic"] = view.orthographic;
     o["symmetryX"] = view.symmetryX;
@@ -129,6 +134,9 @@ View deserializeView(const QByteArray &data)
     view.uvOverlay = o["uvOverlay"].toBool(true);
     view.activeTextureSet = o["activeTextureSet"].toString();
     view.activeMap = o["activeMap"].toInt(0);
+    view.activeMapName = o["activeMapName"].toString();
+    for (const QJsonValue &v : o["meshSets"].toArray()) view.meshSets.append(v.toString());
+    view.bumpStrength = float(o["bumpStrength"].toDouble(0.5));
     view.display = o["display"].toInt(0);
     view.orthographic = o["orthographic"].toBool(false);
     view.symmetryX = o["symmetryX"].toBool(false);

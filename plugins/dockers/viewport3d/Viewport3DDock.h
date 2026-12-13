@@ -11,6 +11,7 @@
 #include <QPointer>
 #include <QScopedPointer>
 #include <QTimer>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QUuid>
 
@@ -130,6 +131,9 @@ private:
     QHash<QString, KisNodeWSP> m_lastLayer;     ///< per set and map, the layer last painted on
     QHash<QUuid, quint8> m_savedOpacity;        ///< opacity of groups hidden on the canvas
     QTimer m_structureTimer;
+    QVector<QString> m_meshSetOverride;          ///< per mesh, set chosen by separating; empty: by material
+    class QSlider *m_bumpSlider {nullptr};
+    QElapsedTimer m_ignoreActivations;
 };
 
 #endif

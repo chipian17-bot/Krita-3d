@@ -38,6 +38,9 @@ struct View {
     bool uvOverlay {true};
     QString activeTextureSet;
     int activeMap {0};
+    QString activeMapName;
+    QVector<QString> meshSets;
+    float bumpStrength {0.5f};
     int display {0};
     bool orthographic {false};
     bool symmetryX {false};

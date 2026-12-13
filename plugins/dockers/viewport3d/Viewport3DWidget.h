@@ -46,7 +46,7 @@ public:
     Q_ENUM(ViewMode)
 
     /// Texture maps of a texture set (one material or mesh group).
-    enum TextureMap { ColorMap = 0, RoughnessMap, EmissionMap, MapCount };
+    enum TextureMap { ColorMap = 0, RoughnessMap, MetallicMap, HeightMap, EmissionMap, MapCount };
 
     /// Where a texture map comes from: the projection of a node, or the whole image.
     struct TextureSource {
@@ -92,6 +92,9 @@ public:
 
     bool isOrthographic() const { return m_ortho; }
     void setOrthographic(bool ortho);
+    /// Height map bump strength, 0..1.
+    void setBumpStrength(float strength);
+    float bumpStrength() const { return m_bumpStrength; }
     bool environmentLight() const { return m_envLight; }
     void setEnvironmentLight(bool on);
     bool isGridVisible() const { return m_gridVisible; }
@@ -112,8 +115,12 @@ public:
     bool isMeshVisible(int index) const;
     void setMeshVisible(int index, bool visible);
 
+    /// The mesh selected last, -1 if none.
     int selectedMesh() const { return m_selectedMesh; }
     void setSelectedMesh(int index);
+    /// All selected meshes; strokes land on these only (all visible meshes if none).
+    QVector<int> selectedMeshes() const { return m_selectedMeshes; }
+    void setSelectedMeshes(const QVector<int> &meshes);
 
     /// Mesh index and texture coordinate under a widget position.
     PickResult pick(const QPointF &widgetPos);
@@ -245,6 +252,7 @@ private:
     Viewport3DModel m_model;
     QVector<bool> m_meshVisible;
     int m_selectedMesh {-1};
+    QVector<int> m_selectedMeshes;
     ViewMode m_viewMode {Lit};
 
     QVector<GpuMesh*> m_gpuMeshes;
@@ -296,6 +304,7 @@ private:
 
     // display
     bool m_envLight {true};
+    float m_bumpStrength {0.5f};
     bool m_gridVisible {true};
     GLuint m_gridVao {0};
     GLuint m_gridVbo {0};
@@ -311,6 +320,7 @@ private:
     QPointF m_pressPos;
     QPointF m_hoverPos {-1, -1};
     bool m_spaceHeld {false};
+    bool m_pressShift {false};
     bool m_outlineValid {false};
     qreal m_outlineDiameter {0.0};
     QElapsedTimer m_tabletReleaseTimer;

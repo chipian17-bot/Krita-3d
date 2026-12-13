@@ -29,6 +29,8 @@ QString mapGroupName(int map)
 {
     switch (map) {
     case Roughness: return QStringLiteral("Roughness");
+    case Metallic: return QStringLiteral("Metallic");
+    case Height: return QStringLiteral("Height");
     case Emission: return QStringLiteral("Emission");
     default: return QStringLiteral("Color");
     }
@@ -38,9 +40,19 @@ QString mapDisplayName(int map)
 {
     switch (map) {
     case Roughness: return i18nc("texture map", "Roughness");
+    case Metallic: return i18nc("texture map", "Metallic");
+    case Height: return i18nc("texture map", "Height");
     case Emission: return i18nc("texture map", "Emission");
     default: return i18nc("texture map", "Color");
     }
+}
+
+int mapFromName(const QString &name)
+{
+    for (int m = 0; m < MapCount; ++m) {
+        if (mapGroupName(m) == name) return m;
+    }
+    return -1;
 }
 
 namespace
@@ -112,7 +124,8 @@ KisNodeSP defaultPaintLayer(KisNodeSP mapGroup)
     return KisNodeSP();
 }
 
-bool createGroups(KisViewManager *view, KisImageSP image, const QStringList &keys)
+bool createGroups(KisViewManager *view, KisImageSP image, const QStringList &keys,
+                  const QHash<QString, QString> &sources, const QString &receiver)
 {
     if (!view || !image || keys.isEmpty()) return false;
 
@@ -127,6 +140,7 @@ bool createGroups(KisViewManager *view, KisImageSP image, const QStringList &key
     if (!missing) return false;
 
     const bool firstTime = !hasAnySetGroup(image, keys);
+    const QString receiverKey = keys.contains(receiver) ? receiver : keys.first();
     KisNodeSP root = image->rootLayer();
 
     // layers painted so far, bottom to top
@@ -137,9 +151,25 @@ bool createGroups(KisViewManager *view, KisImageSP image, const QStringList &key
         }
     }
 
+    // where new sets copy their maps from, looked up before anything moves
+    QHash<QString, KisNodeSP> sourceSets;
+    for (auto it = sources.constBegin(); it != sources.constEnd(); ++it) {
+        KisNodeSP src = findSetGroup(image, it.value());
+        if (src && !findSetGroup(image, it.key())) sourceSets.insert(it.key(), src);
+    }
+
     const KoColorSpace *cs = image->colorSpace();
     KisNodeCommandsAdapter adapter(view);
     adapter.beginMacro(kundo2_i18n("Create Texture Groups"));
+
+    auto addCopies = [&adapter](const QList<KisNodeSP> &nodes, KisNodeSP parent) {
+        KisNodeSP below;
+        for (KisNodeSP node : nodes) {
+            KisNodeSP copy = node->clone();
+            adapter.addNode(copy, parent, below);
+            below = copy;
+        }
+    };
 
     // the first set ends up on top
     for (int k = keys.size() - 1; k >= 0; --k) {
@@ -149,32 +179,59 @@ bool createGroups(KisViewManager *view, KisImageSP image, const QStringList &key
             set = new KisGroupLayer(image, key, OPACITY_OPAQUE_U8);
             adapter.addNode(set, root, root->lastChild());
         }
-        // Color on top, then Roughness, then Emission
+        // Color on top, Emission at the bottom
         for (int m = MapCount - 1; m >= 0; --m) {
             if (findMapGroup(set, m)) continue;
             KisNodeSP group = new KisGroupLayer(image, mapGroupName(m), OPACITY_OPAQUE_U8);
             adapter.addNode(group, set, set->lastChild());
 
-            if (m == Color && firstTime && k == 0 && !existing.isEmpty()) {
-                KisNodeSP below;
-                for (KisNodeSP node : existing) {
-                    adapter.moveNode(node, group, below);
-                    below = node;
+            // a separated set starts out looking like the one it came from
+            KisNodeSP sourceMap = findMapGroup(sourceSets.value(key), m);
+            if (sourceMap && sourceMap->childCount() > 0) {
+                QList<KisNodeSP> children;
+                for (KisNodeSP c = sourceMap->firstChild(); c; c = c->nextSibling()) children.append(c);
+                addCopies(children, group);
+                continue;
+            }
+
+            if (m == Color && firstTime && !existing.isEmpty()) {
+                if (key == receiverKey) {
+                    KisNodeSP below;
+                    for (KisNodeSP node : existing) {
+                        adapter.moveNode(node, group, below);
+                        below = node;
+                    }
+                } else {
+                    addCopies(existing, group);
                 }
                 continue;
             }
 
             KisPaintLayerSP layer;
-            if (m == Color) {
+            switch (m) {
+            case Color:
                 layer = new KisPaintLayer(image, i18n("Base color"), OPACITY_OPAQUE_U8, cs);
                 layer->paintDevice()->fill(image->bounds(), KoColor(QColor(255, 255, 255), cs));
-            } else if (m == Roughness) {
+                break;
+            case Roughness:
                 // middle roughness, a satin look
                 layer = new KisPaintLayer(image, i18n("Base roughness"), OPACITY_OPAQUE_U8, cs);
                 layer->paintDevice()->fill(image->bounds(), KoColor(QColor(128, 128, 128), cs));
-            } else {
+                break;
+            case Metallic:
+                // black: not metal
+                layer = new KisPaintLayer(image, i18n("Base metallic"), OPACITY_OPAQUE_U8, cs);
+                layer->paintDevice()->fill(image->bounds(), KoColor(QColor(0, 0, 0), cs));
+                break;
+            case Height:
+                // middle gray: flat; lighter raises, darker carves in
+                layer = new KisPaintLayer(image, i18n("Base height"), OPACITY_OPAQUE_U8, cs);
+                layer->paintDevice()->fill(image->bounds(), KoColor(QColor(128, 128, 128), cs));
+                break;
+            default:
                 // transparent: nothing glows until painted
                 layer = new KisPaintLayer(image, i18n("Emission"), OPACITY_OPAQUE_U8, cs);
+                break;
             }
             adapter.addNode(layer, group, KisNodeSP());
         }

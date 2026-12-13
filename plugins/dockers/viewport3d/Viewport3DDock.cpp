@@ -16,6 +16,9 @@
 #include <QInputDialog>
 #include <QActionGroup>
 #include <QMenu>
+#include <QElapsedTimer>
+#include <QSlider>
+#include <QWidgetAction>
 #include <QPainter>
 #include <QLabel>
 #include <QMessageBox>
@@ -95,6 +98,24 @@ Viewport3DDock::Viewport3DDock()
         m_viewport->setGridVisible(on);
         slotStateChanged();
     });
+    {
+        QWidget *bumpBox = new QWidget(displayMenu);
+        QHBoxLayout *bumpLayout = new QHBoxLayout(bumpBox);
+        bumpLayout->setContentsMargins(8, 2, 8, 2);
+        bumpLayout->addWidget(new QLabel(i18n("Height bumps"), bumpBox));
+        m_bumpSlider = new QSlider(Qt::Horizontal, bumpBox);
+        m_bumpSlider->setRange(0, 100);
+        m_bumpSlider->setValue(50);
+        m_bumpSlider->setToolTip(i18n("How strongly the Height map shows as bumps in the 3D view"));
+        bumpLayout->addWidget(m_bumpSlider);
+        QWidgetAction *bumpAction = new QWidgetAction(displayMenu);
+        bumpAction->setDefaultWidget(bumpBox);
+        displayMenu->addAction(bumpAction);
+        connect(m_bumpSlider, &QSlider::valueChanged, this, [this](int value) {
+            m_viewport->setBumpStrength(value / 100.0f);
+            slotStateChanged();
+        });
+    }
     displayMenu->addSeparator();
     displayMenu->addSection(i18n("Show on the model"));
     m_displayGroup = new QActionGroup(displayMenu);
@@ -247,8 +268,9 @@ Viewport3DDock::Viewport3DDock()
     m_groupsButton->setIcon(KisIconUtils::loadIcon("groupLayer"));
     m_groupsButton->setText(i18n("Texture groups"));
     m_groupsButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    m_groupsButton->setToolTip(i18n("Create a layer group per material (or per mesh without a material), "
-                                    "each with Color, Roughness and Emission groups. "
+    m_groupsButton->setToolTip(i18n("With meshes selected: separate them into layer groups of their own "
+                                    "(the other meshes share one group). Nothing selected: one group per material. "
+                                    "Each group holds Color, Roughness, Metallic, Height and Emission. "
                                     "Only the active mesh's group shows on the 2D canvas."));
     m_groupsButton->setAutoRaise(true);
     connect(m_groupsButton, SIGNAL(clicked()), SLOT(slotCreateGroups()));
@@ -285,8 +307,8 @@ Viewport3DDock::Viewport3DDock()
     m_meshList = new QTreeWidget(listPage);
     m_meshList->setHeaderLabels({i18n("Meshes"), i18n("Texture set")});
     m_meshList->setRootIsDecorated(false);
-    m_meshList->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_meshList->setToolTip(i18n("Check to show, uncheck to hide. Click to select."));
+    m_meshList->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_meshList->setToolTip(i18n("Check to show, uncheck to hide. Click to select, Ctrl+click or Shift+click to select several."));
     connect(m_meshList, SIGNAL(itemChanged(QTreeWidgetItem*,int)), SLOT(slotMeshItemChanged(QTreeWidgetItem*,int)));
     connect(m_meshList, SIGNAL(itemSelectionChanged()), SLOT(slotListSelectionChanged()));
     listLayout->addWidget(m_meshList);
@@ -386,6 +408,7 @@ void Viewport3DDock::syncOverlay()
         m_uvOverlay->meshVisible[i] = m_viewport->isMeshVisible(i) && (!sets || meshKey(i) == m_activeKey);
     }
     m_uvOverlay->selectedMesh = m_viewport->selectedMesh();
+    m_uvOverlay->selectedMeshes = m_viewport->selectedMeshes();
     m_uvOverlay->generation++;
     if (m_canvas) {
         m_canvas->updateCanvas();
@@ -421,6 +444,9 @@ Viewport3DDocumentState::View Viewport3DDock::currentView() const
     view.uvOverlay = m_uvOverlay->enabled;
     view.activeTextureSet = m_activeKey;
     view.activeMap = m_activeMap;
+    view.activeMapName = Viewport3DTextureSets::mapGroupName(m_activeMap);
+    view.meshSets = m_meshSetOverride;
+    view.bumpStrength = m_viewport->bumpStrength();
     view.display = m_display;
     view.orthographic = m_viewport->isOrthographic();
     view.symmetryX = m_viewport->symmetryX();
@@ -501,6 +527,7 @@ void Viewport3DDock::restoreFromDocument()
     }
 
     m_restoring = true;
+    m_meshSetOverride = view.valid ? view.meshSets : QVector<QString>();
     m_modelData = Viewport3DDocumentState::serializeModel(model);
     m_modelStoredIn = image;
     applyModel(model);
@@ -530,12 +557,39 @@ void Viewport3DDock::restoreFromDocument()
         m_gridAction->setChecked(view.grid);
         m_activeKey = view.activeTextureSet;
         m_activeMap = qBound(0, view.activeMap, int(Viewport3DTextureSets::MapCount) - 1);
+        if (!view.activeMapName.isEmpty() && Viewport3DTextureSets::mapFromName(view.activeMapName) >= 0) {
+            m_activeMap = Viewport3DTextureSets::mapFromName(view.activeMapName);
+        } else if (view.activeMap == 2) {
+            m_activeMap = Viewport3DTextureSets::Emission; // saved before Metallic and Height existed
+        }
+        m_viewport->setBumpStrength(view.bumpStrength);
+        m_bumpSlider->setValue(qRound(view.bumpStrength * 100));
         setDisplay(view.display);
     }
     m_restoring = false;
     m_stateDirty = false;
     updateTextureSets(false);
     m_stateDirty = false;
+
+    // The layer that was active when the document was saved wins: show its
+    // set and map, so the canvas and the brush agree.
+    QTimer::singleShot(0, this, [this]() {
+        if (!hasTextureSets() || !m_canvas || !m_canvas->viewManager()) return;
+        QString key;
+        int map = 0;
+        KisNodeSP node = m_canvas->viewManager()->activeNode();
+        const bool dirty = m_stateDirty;
+        if (node && Viewport3DTextureSets::locate(node, setKeys(), &key, &map)) {
+            if (key != m_activeKey || map != m_activeMap) {
+                m_activeKey = key;
+                m_activeMap = map;
+                updateTextureSets(false);
+            }
+        } else {
+            updateTextureSets(true);
+        }
+        m_stateDirty = dirty;
+    });
 }
 
 void Viewport3DDock::updateStatus()
@@ -598,6 +652,7 @@ void Viewport3DDock::slotExportTexture()
         QVector<bool> include;
         QString path;
         bool overBlack {false}; ///< emission: unpainted areas emit nothing
+        QString normalPath;     ///< height: also write a normal map here
     };
     QVector<Job> jobs;
     const QStringList keys = setKeys();
@@ -609,7 +664,7 @@ void Viewport3DDock::slotExportTexture()
             if (!set) continue;
             QVector<bool> include;
             for (int i = 0; i < model.meshes.size(); ++i) {
-                include.append(m_viewport->isMeshVisible(i) && model.meshes[i].textureSetKey() == key);
+                include.append(m_viewport->isMeshVisible(i) && meshKey(i) == key);
             }
             for (int m = 0; m < MapCount; ++m) {
                 KisNodeSP group = findMapGroup(set, m);
@@ -618,6 +673,10 @@ void Viewport3DDock::slotExportTexture()
                 job.device = group->projection();
                 job.include = include;
                 job.overBlack = m == Emission;
+                if (m == Height) {
+                    job.normalPath = target.dir().filePath(QStringLiteral("%1_%2_Normal.%3").arg(target.completeBaseName(),
+                                                           fileNamePart(key), target.suffix()));
+                }
                 job.path = target.dir().filePath(QStringLiteral("%1_%2_%3.%4").arg(target.completeBaseName(),
                                                  fileNamePart(key), mapGroupName(m), target.suffix()));
                 jobs.append(job);
@@ -633,6 +692,7 @@ void Viewport3DDock::slotExportTexture()
     }
 
     QStringList failed;
+    int written = 0;
     for (const Job &job : jobs) {
         // 8 bit sRGB
         QImage texture = job.device->convertToQImage(nullptr, bounds.x(), bounds.y(), bounds.width(), bounds.height());
@@ -649,6 +709,12 @@ void Viewport3DDock::slotExportTexture()
         }
         texture = texture.convertToFormat(jpeg ? QImage::Format_RGB32 : QImage::Format_ARGB32);
         if (!texture.save(job.path, nullptr, jpeg ? 95 : -1)) failed.append(job.path);
+        if (!job.normalPath.isEmpty()) {
+            const QImage normal = TextureExport::normalFromHeight(texture, 4.0f * m_viewport->bumpStrength() / 0.5f);
+            if (!normal.save(job.normalPath, nullptr, jpeg ? 95 : -1)) failed.append(job.normalPath);
+            ++written;
+        }
+        ++written;
     }
     QApplication::restoreOverrideCursor();
 
@@ -657,7 +723,7 @@ void Viewport3DDock::slotExportTexture()
     } else if (m_canvas && m_canvas->viewManager()) {
         m_canvas->viewManager()->showFloatingMessage(
             i18np("Texture exported with %2 px seam padding", "%1 textures exported with %2 px seam padding",
-                  jobs.size(), padding), QIcon());
+                  written, padding), QIcon());
     }
 }
 
@@ -691,6 +757,7 @@ void Viewport3DDock::slotOpenModel()
     }
 
     model.sourcePath = path;
+    m_meshSetOverride.clear();
     m_modelData = Viewport3DDocumentState::serializeModel(model);
     m_modelStoredIn = KisImageWSP();
     applyModel(model);
@@ -714,10 +781,11 @@ void Viewport3DDock::rebuildMeshList()
         const Viewport3DMesh &mesh = model.meshes[i];
         QTreeWidgetItem *item = new QTreeWidgetItem(m_meshList);
         item->setText(0, mesh.hasUVs ? mesh.name : i18n("%1 (no UVs)", mesh.name));
-        item->setText(1, mesh.textureSetKey());
+        item->setText(1, meshKey(i));
         item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
         item->setCheckState(0, m_viewport->isMeshVisible(i) ? Qt::Checked : Qt::Unchecked);
         item->setData(0, Qt::UserRole, i);
+        item->setSelected(m_viewport->selectedMeshes().contains(i));
     }
     m_updatingList = false;
 }
@@ -733,18 +801,28 @@ void Viewport3DDock::slotMeshItemChanged(QTreeWidgetItem *item, int column)
 void Viewport3DDock::slotListSelectionChanged()
 {
     if (m_updatingList) return;
-    const QList<QTreeWidgetItem*> items = m_meshList->selectedItems();
-    m_viewport->setSelectedMesh(items.isEmpty() ? -1 : items.first()->data(0, Qt::UserRole).toInt());
+    QVector<int> meshes;
+    for (QTreeWidgetItem *item : m_meshList->selectedItems()) meshes.append(item->data(0, Qt::UserRole).toInt());
+    // the item clicked last decides the active set
+    QTreeWidgetItem *current = m_meshList->currentItem();
+    if (current && current->isSelected()) {
+        const int c = current->data(0, Qt::UserRole).toInt();
+        meshes.removeAll(c);
+        meshes.append(c);
+    }
+    m_viewport->setSelectedMeshes(meshes);
 }
 
 void Viewport3DDock::slotViewportSelectionChanged(int index)
 {
     m_updatingList = true;
-    m_meshList->clearSelection();
+    const QVector<int> selected = m_viewport->selectedMeshes();
+    for (int i = 0; i < m_meshList->topLevelItemCount(); ++i) {
+        m_meshList->topLevelItem(i)->setSelected(selected.contains(i));
+    }
     if (index >= 0 && index < m_meshList->topLevelItemCount()) {
-        QTreeWidgetItem *item = m_meshList->topLevelItem(index);
-        item->setSelected(true);
-        m_meshList->scrollToItem(item);
+        m_meshList->setCurrentItem(m_meshList->topLevelItem(index), 0, QItemSelectionModel::NoUpdate);
+        m_meshList->scrollToItem(m_meshList->topLevelItem(index));
     }
     m_updatingList = false;
     if (!m_switching && index >= 0 && hasTextureSets() && meshKey(index) != m_activeKey) {
@@ -770,11 +848,11 @@ void Viewport3DDock::slotShowAll()
 
 void Viewport3DDock::slotIsolateSelected()
 {
-    const int selected = m_viewport->selectedMesh();
-    if (selected < 0) return;
+    const QVector<int> selected = m_viewport->selectedMeshes();
+    if (selected.isEmpty()) return;
     m_updatingList = true;
     for (int i = 0; i < m_meshList->topLevelItemCount(); ++i) {
-        const bool visible = (i == selected);
+        const bool visible = selected.contains(i);
         m_meshList->topLevelItem(i)->setCheckState(0, visible ? Qt::Checked : Qt::Unchecked);
         m_viewport->setMeshVisible(i, visible);
     }
@@ -790,16 +868,20 @@ void Viewport3DDock::slotIsolateSelected()
 QString Viewport3DDock::meshKey(int mesh) const
 {
     const Viewport3DModel &model = m_viewport->model();
-    return mesh >= 0 && mesh < model.meshes.size() ? model.meshes[mesh].textureSetKey() : QString();
+    if (mesh < 0 || mesh >= model.meshes.size()) return QString();
+    // set by separating meshes into their own groups
+    if (mesh < m_meshSetOverride.size() && !m_meshSetOverride[mesh].isEmpty()) return m_meshSetOverride[mesh];
+    return model.meshes[mesh].textureSetKey();
 }
 
 QStringList Viewport3DDock::setKeys() const
 {
     // meshes without UVs can't show a texture, they get no set
     QStringList keys;
-    for (const Viewport3DMesh &mesh : m_viewport->model().meshes) {
-        const QString key = mesh.textureSetKey();
-        if (mesh.hasUVs && !keys.contains(key)) keys.append(key);
+    const Viewport3DModel &model = m_viewport->model();
+    for (int i = 0; i < model.meshes.size(); ++i) {
+        const QString key = meshKey(i);
+        if (model.meshes[i].hasUVs && !keys.contains(key)) keys.append(key);
     }
     return keys;
 }
@@ -818,20 +900,76 @@ void Viewport3DDock::slotCreateGroups()
         QMessageBox::information(this, i18n("Texture Groups"), i18n("Import a model first: the groups follow its materials."));
         return;
     }
+    using namespace Viewport3DTextureSets;
+    const Viewport3DModel &model = m_viewport->model();
+    QVector<int> selected;
+    for (int i : m_viewport->selectedMeshes()) {
+        if (model.meshes[i].hasUVs) selected.append(i);
+    }
+
+    QHash<QString, QString> sources;
+    QString receiver;
+    if (!selected.isEmpty()) {
+        // Separate the selected meshes: each gets a group of its own, which
+        // starts as a copy of the group it was in. Meshes not grouped yet
+        // stay together in one shared group.
+        m_meshSetOverride.resize(model.meshes.size());
+        const QStringList before = setKeys();
+        bool anyUngrouped = false;
+        for (int i = 0; i < model.meshes.size(); ++i) {
+            if (selected.contains(i) || !model.meshes[i].hasUVs) continue;
+            if (!findSetGroup(image, meshKey(i))) anyUngrouped = true;
+        }
+        const QString shared = i18nc("layer group of meshes not separated", "Shared");
+        for (int i = 0; i < model.meshes.size(); ++i) {
+            if (selected.contains(i) || !model.meshes[i].hasUVs) continue;
+            if (!findSetGroup(image, meshKey(i))) m_meshSetOverride[i] = shared;
+        }
+        if (anyUngrouped) receiver = shared;
+        for (int i : selected) {
+            const QString previous = meshKey(i);
+            QString key = model.meshes[i].name;
+            // a mesh name can clash with a material or another mesh
+            int n = 2;
+            QStringList taken = before;
+            for (int j = 0; j < model.meshes.size(); ++j) {
+                if (j != i) taken.append(meshKey(j));
+            }
+            while (key != previous && taken.contains(key)) key = QStringLiteral("%1 %2").arg(model.meshes[i].name).arg(n++);
+            if (key == previous) continue; // already its own group
+            m_meshSetOverride[i] = key;
+            if (findSetGroup(image, previous)) sources.insert(key, previous);
+        }
+        if (receiver.isEmpty() && !hasAnySetGroup(image, before)) receiver = meshKey(selected.last());
+        rebuildMeshList();
+    }
+
     const QStringList keys = setKeys();
-    if (!Viewport3DTextureSets::createGroups(m_canvas->viewManager(), image, keys)) {
+    if (!createGroups(m_canvas->viewManager(), image, keys, sources, receiver)) {
         m_canvas->viewManager()->showFloatingMessage(i18n("Every texture set already has its layer groups"), QIcon());
         return;
     }
     image->waitForDone();
-    if (m_activeKey.isEmpty() || !keys.contains(m_activeKey)) {
-        const int selected = m_viewport->selectedMesh();
-        m_activeKey = selected >= 0 ? meshKey(selected) : keys.first();
+    // Krita activates the layers it just added or moved, a little later.
+    // That must not switch the active set away from the separated mesh.
+    m_ignoreActivations.start();
+    if (!selected.isEmpty()) {
+        m_activeKey = meshKey(selected.last());
+    } else if (m_activeKey.isEmpty() || !keys.contains(m_activeKey)) {
+        const int sel = m_viewport->selectedMesh();
+        m_activeKey = sel >= 0 ? meshKey(sel) : keys.first();
     }
     updateTextureSets(true);
+    const QString key = m_activeKey;
+    QTimer::singleShot(400, this, [this, key]() {
+        m_ignoreActivations.invalidate();
+        if (setKeys().contains(key)) setActiveSet(key, m_activeMap, true);
+    });
     storeState(true);
     m_canvas->viewManager()->showFloatingMessage(
-        i18np("Created texture groups for 1 texture set", "Created texture groups for %1 texture sets", keys.size()),
+        selected.isEmpty()
+            ? i18np("Texture groups ready for 1 texture set", "Texture groups ready for %1 texture sets", keys.size())
+            : i18np("Separated 1 mesh into its own group", "Separated %1 meshes into their own groups", selected.size()),
         QIcon());
 }
 
@@ -843,6 +981,7 @@ void Viewport3DDock::slotMapChanged(int index)
 void Viewport3DDock::slotNodeActivated(KisNodeSP node)
 {
     if (m_switching || !node || m_viewport->model().isEmpty()) return;
+    if (m_ignoreActivations.isValid() && m_ignoreActivations.elapsed() < 400) return;
     QString key;
     int map = 0;
     if (Viewport3DTextureSets::locate(node, setKeys(), &key, &map)) {
@@ -951,19 +1090,17 @@ void Viewport3DDock::updateTextureSets(bool activateLayer)
             if (set && key == m_activeKey) {
                 if (m_display == DisplayActiveMap) {
                     s.maps[Viewport3DWidget::ColorMap].node = findMapGroup(set, m_activeMap);
-                    s.maps[Viewport3DWidget::RoughnessMap] = Viewport3DWidget::TextureSource();
-                    s.maps[Viewport3DWidget::EmissionMap] = Viewport3DWidget::TextureSource();
+                    for (int m = 1; m < MapCount; ++m) s.maps[m] = Viewport3DWidget::TextureSource();
                 } else if (m_display == DisplayActiveLayer && activeLayer) {
                     s.maps[Viewport3DWidget::ColorMap].node = activeLayer;
-                    s.maps[Viewport3DWidget::RoughnessMap] = Viewport3DWidget::TextureSource();
-                    s.maps[Viewport3DWidget::EmissionMap] = Viewport3DWidget::TextureSource();
+                    for (int m = 1; m < MapCount; ++m) s.maps[m] = Viewport3DWidget::TextureSource();
                 }
             }
             sources.append(s);
         }
         paintable.resize(model.meshes.size());
         for (int i = 0; i < model.meshes.size(); ++i) {
-            const QString key = model.meshes[i].textureSetKey();
+            const QString key = meshKey(i);
             meshSet[i] = keys.contains(key) && findSetGroup(image, key) ? keys.indexOf(key) : -1;
             paintable[i] = key == m_activeKey;
         }

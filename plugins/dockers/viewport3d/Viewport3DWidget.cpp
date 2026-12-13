@@ -81,10 +81,15 @@ uniform sampler2D uTexture;     // color map
 uniform sampler2D uShadowMap;
 uniform sampler2D uRoughTex;    // roughness in red
 uniform sampler2D uEmitTex;     // emission color
+uniform sampler2D uMetalTex;    // metallic in red
+uniform sampler2D uHeightTex;   // height in red, 50% gray = flat
 uniform int uMode;          // 0 lit, 1 flat, 2 wireframe, 3 unlit
 uniform bool uHasTexture;
 uniform bool uHasRough;
 uniform bool uHasEmit;
+uniform bool uHasMetal;
+uniform bool uHasHeight;
+uniform float uBumpScale;   // world units of height for the full 0..1 range
 uniform bool uHasUVs;
 uniform bool uEnvLight;
 uniform bool uOrtho;
@@ -139,7 +144,14 @@ float roughness()
 {
     if (!uHasRough || !uHasUVs) return 0.5;
     vec4 t = texture(uRoughTex, texCoord());
-    return clamp(mix(0.5, t.r, t.a), 0.03, 1.0);
+    return clamp(mix(0.5, t.r, t.a), 0.04, 1.0);
+}
+
+float metallic()
+{
+    if (!uHasMetal || !uHasUVs) return 0.0;
+    vec4 t = texture(uMetalTex, texCoord());
+    return clamp(t.r * t.a, 0.0, 1.0);
 }
 
 vec3 emission()
@@ -147,6 +159,25 @@ vec3 emission()
     if (!uHasEmit || !uHasUVs) return vec3(0.0);
     vec4 t = texture(uEmitTex, texCoord());
     return t.rgb * t.a;
+}
+
+// Height as bumps: perturbs the normal from screen-space derivatives of
+// the height and the surface position (Mikkelsen 2010), no tangents needed.
+vec3 bumpedNormal(vec3 n)
+{
+    if (!uHasHeight || !uHasUVs || uBumpScale <= 0.0) return n;
+    vec4 t = texture(uHeightTex, texCoord());
+    float h = mix(0.5, t.r, t.a) * uBumpScale;
+    vec3 dpdx = dFdx(vPos);
+    vec3 dpdy = dFdy(vPos);
+    float dhdx = dFdx(h);
+    float dhdy = dFdy(h);
+    vec3 r1 = cross(dpdy, n);
+    vec3 r2 = cross(n, dpdx);
+    float det = dot(dpdx, r1);
+    if (abs(det) < 1e-12) return n;
+    vec3 grad = sign(det) * (dhdx * r1 + dhdy * r2);
+    return normalize(abs(det) * n - grad);
 }
 
 // soft studio environment: warm ground, bright horizon, cool sky
@@ -162,34 +193,60 @@ vec3 environment(vec3 d)
     return c;
 }
 
-vec3 shade(vec3 n, vec3 color, float shadow, float rough)
+// environment seen through a rough surface: blurrier and closer to the average
+vec3 environmentRough(vec3 r, vec3 n, float rough)
+{
+    vec3 d = normalize(mix(r, n, rough * rough));
+    vec3 sharp = environment(d);
+    vec3 blurred = (environment(d) + environment(normalize(d + vec3(0.35, 0.0, 0.0)))
+                    + environment(normalize(d + vec3(-0.35, 0.0, 0.0)))
+                    + environment(normalize(d + vec3(0.0, 0.35, 0.0)))) * 0.25;
+    return mix(sharp, blurred, rough);
+}
+
+const float PI = 3.14159265;
+
+// metallic / roughness PBR: GGX, Smith-Schlick, Schlick Fresnel
+vec3 shade(vec3 n, vec3 baseColor, float shadow, float rough, float metal)
 {
     vec3 v = uOrtho ? uViewDir : normalize(uEye - vPos);
-    vec3 h = normalize(uLightDir + v);
-    float ndl = max(dot(n, uLightDir), 0.0);
-    float ndv = max(dot(n, v), 0.0);
-    float diffuse = ndl * shadow;
+    vec3 l = uLightDir;
+    vec3 h = normalize(l + v);
+    float ndl = max(dot(n, l), 0.0);
+    float ndv = max(dot(n, v), 1e-4);
+    float ndh = max(dot(n, h), 0.0);
+    float vdh = max(dot(v, h), 0.0);
 
-    // Blinn-Phong lobe from roughness, normalized so rough surfaces don't glow
+    vec3 f0 = mix(vec3(0.04), baseColor, metal);
+    vec3 diffuseColor = baseColor * (1.0 - metal);
+
     float a = rough * rough;
-    float shininess = clamp(2.0 / (a * a) - 2.0, 1.0, 4096.0);
-    float fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
-    float spec = pow(max(dot(n, h), 0.0), shininess) * (shininess + 8.0) / 25.13 * ndl * shadow;
-    vec3 specular = vec3(spec) * mix(0.04, 1.0, pow(1.0 - max(dot(h, v), 0.0), 5.0));
+    float a2 = a * a;
+    float dd = ndh * ndh * (a2 - 1.0) + 1.0;
+    float D = a2 / (PI * dd * dd);
+    float k = (rough + 1.0) * (rough + 1.0) / 8.0;
+    float G = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+    vec3 F = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);
+    vec3 specular = D * G * F / max(4.0 * ndv * ndl, 1e-4);
+
+    vec3 lightColor = vec3(2.6);
+    vec3 direct = (diffuseColor / PI * (1.0 - F) + specular) * lightColor * ndl * shadow;
 
     vec3 ambient;
-    vec3 reflection = vec3(0.0);
     if (uEnvLight) {
-        ambient = environment(n) * 0.55;
-        vec3 r = reflect(-v, n);
-        // rough surfaces see a blurrier, dimmer environment
-        vec3 env = mix(environment(r), environment(n), rough);
-        reflection = env * fresnel * (1.0 - rough * 0.7) * 0.6;
+        // split-sum approximation of the environment BRDF (Karis)
+        vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+        vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+        vec4 rr = rough * c0 + c1;
+        float a004 = min(rr.x * rr.x, exp2(-9.28 * ndv)) * rr.x + rr.y;
+        vec2 ab = vec2(-1.04, 1.04) * a004 + rr.zw;
+        vec3 envSpec = environmentRough(reflect(-v, n), n, rough) * (f0 * ab.x + ab.y);
+        ambient = diffuseColor * environment(n) * 0.55 + envSpec * 0.8;
     } else {
         float hemi = 0.5 + 0.5 * n.y;
-        ambient = mix(vec3(0.16, 0.15, 0.14), vec3(0.30, 0.32, 0.36), hemi);
+        ambient = (diffuseColor + f0 * 0.5) * mix(vec3(0.16, 0.15, 0.14), vec3(0.30, 0.32, 0.36), hemi);
     }
-    return color * (ambient + diffuse * vec3(0.85)) + specular * 0.5 + reflection;
+    return direct + ambient;
 }
 
 void main()
@@ -215,7 +272,8 @@ void main()
                 if (!gl_FrontFacing) n = -n;
                 shadow = shadowFactor(n);
             }
-            color = shade(n, base, shadow, roughness());
+            n = bumpedNormal(n);
+            color = shade(n, base, shadow, roughness(), metallic());
         }
         color += emission();
     }
@@ -469,6 +527,7 @@ void Viewport3DWidget::setModel(const Viewport3DModel &model)
     m_model = model;
     m_meshVisible = QVector<bool>(m_model.meshes.size(), true);
     m_selectedMesh = -1;
+    m_selectedMeshes.clear();
     m_meshesDirty = true;
     m_gridDirty = true;
     m_pickCacheValid = false;
@@ -500,10 +559,21 @@ void Viewport3DWidget::setMeshVisible(int index, bool visible)
 void Viewport3DWidget::setSelectedMesh(int index)
 {
     if (index < -1 || index >= m_model.meshes.size()) index = -1;
-    if (m_selectedMesh == index) return;
-    m_selectedMesh = index;
+    setSelectedMeshes(index >= 0 ? QVector<int>{index} : QVector<int>());
+}
+
+void Viewport3DWidget::setSelectedMeshes(const QVector<int> &meshes)
+{
+    QVector<int> valid;
+    for (int i : meshes) {
+        if (i >= 0 && i < m_model.meshes.size() && !valid.contains(i)) valid.append(i);
+    }
+    if (valid == m_selectedMeshes) return;
+    m_selectedMeshes = valid;
+    m_selectedMesh = valid.isEmpty() ? -1 : valid.last();
+    m_outlineValid = false;
     update();
-    Q_EMIT selectedMeshChanged(index);
+    Q_EMIT selectedMeshChanged(m_selectedMesh);
 }
 
 void Viewport3DWidget::frameAll()
@@ -1009,6 +1079,9 @@ void Viewport3DWidget::paintGL()
     m_mainProgram->setUniformValue("uShadowMap", 1);
     m_mainProgram->setUniformValue("uRoughTex", 2);
     m_mainProgram->setUniformValue("uEmitTex", 3);
+    m_mainProgram->setUniformValue("uMetalTex", 4);
+    m_mainProgram->setUniformValue("uHeightTex", 5);
+    m_mainProgram->setUniformValue("uBumpScale", m_sceneRadius * 0.08f * m_bumpStrength);
     m_mainProgram->setUniformValue("uEnvLight", m_envLight);
     m_mainProgram->setUniformValue("uOrtho", m_ortho);
     m_mainProgram->setUniformValue("uViewDir", (eyePosition() - m_target).normalized());
@@ -1029,6 +1102,14 @@ void Viewport3DWidget::paintGL()
         glBindTexture(GL_TEXTURE_2D, rough);
         glActiveTexture(GL_TEXTURE3);
         glBindTexture(GL_TEXTURE_2D, emissive);
+        const GLuint metal = set ? set->maps[MetallicMap].tex : 0;
+        const GLuint height = set ? set->maps[HeightMap].tex : 0;
+        glActiveTexture(GL_TEXTURE4);
+        glBindTexture(GL_TEXTURE_2D, metal);
+        glActiveTexture(GL_TEXTURE5);
+        glBindTexture(GL_TEXTURE_2D, height);
+        m_mainProgram->setUniformValue("uHasMetal", metal != 0);
+        m_mainProgram->setUniformValue("uHasHeight", height != 0);
         m_mainProgram->setUniformValue("uHasTexture", color != 0);
         m_mainProgram->setUniformValue("uHasRough", rough != 0);
         m_mainProgram->setUniformValue("uHasEmit", emissive != 0);
@@ -1037,7 +1118,7 @@ void Viewport3DWidget::paintGL()
     }
     m_mainProgram->release();
 
-    for (GLenum unit : {GL_TEXTURE3, GL_TEXTURE2, GL_TEXTURE1, GL_TEXTURE0}) {
+    for (GLenum unit : {GL_TEXTURE5, GL_TEXTURE4, GL_TEXTURE3, GL_TEXTURE2, GL_TEXTURE1, GL_TEXTURE0}) {
         glActiveTexture(unit);
         glBindTexture(GL_TEXTURE_2D, 0);
     }
@@ -1131,6 +1212,12 @@ void Viewport3DWidget::setOrthographic(bool ortho)
     m_ortho = ortho;
     viewChanged();
     Q_EMIT orthographicChanged(ortho);
+}
+
+void Viewport3DWidget::setBumpStrength(float strength)
+{
+    m_bumpStrength = qBound(0.0f, strength, 1.0f);
+    update();
 }
 
 void Viewport3DWidget::setEnvironmentLight(bool on)
@@ -1354,11 +1441,14 @@ bool Viewport3DWidget::isMeshPaintable(int index) const
         return false;
     }
     if (index < m_paintableMeshes.size() && !m_paintableMeshes[index]) return false;
-    return m_selectedMesh < 0 || m_selectedMesh == index;
+    return m_selectedMeshes.isEmpty() || m_selectedMeshes.contains(index);
 }
 
 QString Viewport3DWidget::paintTargetName() const
 {
+    if (m_selectedMeshes.size() > 1) {
+        return i18np("1 selected mesh", "%1 selected meshes", m_selectedMeshes.size());
+    }
     if (m_selectedMesh >= 0 && m_selectedMesh < m_model.meshes.size()) {
         return m_model.meshes[m_selectedMesh].name;
     }
@@ -1907,6 +1997,7 @@ void Viewport3DWidget::pointerPress(const QPointF &pos, Qt::MouseButton button, 
     const bool alt = mods & Qt::AltModifier;
     const bool shift = mods & Qt::ShiftModifier;
     const bool ctrl = mods & Qt::ControlModifier;
+    m_pressShift = shift;
 
     if (m_spaceHeld) {
         m_drag = ctrl ? Drag::Zoom : shift ? Drag::Pan : Drag::Orbit;
@@ -1973,7 +2064,15 @@ void Viewport3DWidget::pointerRelease(const QPointF &pos, Qt::MouseButton button
     if (m_drag == Drag::Paint) {
         paintRelease();
     } else if (m_drag == Drag::Click && button == Qt::LeftButton) {
-        setSelectedMesh(pick(pos).mesh);
+        const int mesh = pick(pos).mesh;
+        if (m_pressShift && mesh >= 0) {
+            // Ctrl+Shift+click adds or removes a mesh
+            QVector<int> meshes = m_selectedMeshes;
+            if (meshes.contains(mesh)) meshes.removeAll(mesh); else meshes.append(mesh);
+            setSelectedMeshes(meshes);
+        } else {
+            setSelectedMesh(mesh);
+        }
     }
     m_drag = Drag::None;
     update();

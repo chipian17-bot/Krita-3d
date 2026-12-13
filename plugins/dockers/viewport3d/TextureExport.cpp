@@ -6,6 +6,8 @@
 
 #include "TextureExport.h"
 
+#include <QVector3D>
+
 #include <QPainter>
 #include <QPolygonF>
 #include <QtMath>
@@ -122,6 +124,35 @@ void dilate(QImage &image, const QImage &coverage, int pixels)
         for (int q : next) state[q] = 1;
         ring = next;
     }
+}
+
+QImage normalFromHeight(const QImage &heightImage, float strength)
+{
+    const QImage src = heightImage.convertToFormat(QImage::Format_RGB32);
+    const int w = src.width();
+    const int h = src.height();
+    QVector<float> height(w * h);
+    for (int y = 0; y < h; ++y) {
+        const QRgb *row = reinterpret_cast<const QRgb*>(src.constScanLine(y));
+        for (int x = 0; x < w; ++x) height[y * w + x] = qGray(row[x]) / 255.0f;
+    }
+    // textures tile, so the neighbors wrap around
+    auto at = [&](int x, int y) { return height[((y + h) % h) * w + ((x + w) % w)]; };
+
+    QImage out(w, h, QImage::Format_RGB32);
+    for (int y = 0; y < h; ++y) {
+        QRgb *row = reinterpret_cast<QRgb*>(out.scanLine(y));
+        for (int x = 0; x < w; ++x) {
+            const float du = (at(x + 1, y) - at(x - 1, y)) * 0.5f * strength * 255.0f / 16.0f;
+            // image rows go down, v goes up
+            const float dv = (at(x, y - 1) - at(x, y + 1)) * 0.5f * strength * 255.0f / 16.0f;
+            QVector3D n(-du, -dv, 1.0f);
+            n.normalize();
+            row[x] = qRgb(qRound((n.x() * 0.5f + 0.5f) * 255.0f), qRound((n.y() * 0.5f + 0.5f) * 255.0f),
+                          qRound((n.z() * 0.5f + 0.5f) * 255.0f));
+        }
+    }
+    return out;
 }
 
 } // namespace TextureExport

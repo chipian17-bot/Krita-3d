@@ -103,15 +103,19 @@ void UVOverlayDecoration::drawDecoration(QPainter &gc, const QRectF &updateArea,
         const QPen selectedPen(QColor(255, 140, 0, 230), 0);
 
         for (int i = 0; i < m_data->meshEdges.size(); ++i) {
-            if (i >= m_data->meshVisible.size() || !m_data->meshVisible[i] || i == m_data->selectedMesh) continue;
+            if (i >= m_data->meshVisible.size() || !m_data->meshVisible[i] || i == m_data->selectedMesh
+                    || m_data->selectedMeshes.contains(i)) continue;
             p.setPen(pen);
             p.drawLines(m_data->meshEdges[i]);
         }
-        // the selected mesh goes on top
-        const int sel = m_data->selectedMesh;
-        if (sel >= 0 && sel < m_data->meshEdges.size() && sel < m_data->meshVisible.size() && m_data->meshVisible[sel]) {
-            p.setPen(selectedPen);
-            p.drawLines(m_data->meshEdges[sel]);
+        // selected meshes go on top
+        QVector<int> selected = m_data->selectedMeshes;
+        if (m_data->selectedMesh >= 0 && !selected.contains(m_data->selectedMesh)) selected.append(m_data->selectedMesh);
+        p.setPen(selectedPen);
+        for (int sel : selected) {
+            if (sel >= 0 && sel < m_data->meshEdges.size() && sel < m_data->meshVisible.size() && m_data->meshVisible[sel]) {
+                p.drawLines(m_data->meshEdges[sel]);
+            }
         }
     }
 

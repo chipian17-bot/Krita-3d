@@ -42,13 +42,22 @@ act like the middle and right mouse buttons. The **?** button shows this list.
 ### Texture sets and maps (several materials or UV layouts)
 
 Click **Texture groups** (second row of the docker) after importing a model.
-It makes one layer group per texture set at the top of the layer stack:
-meshes that share a material share a set, and a mesh without a named
-material gets its own set (the mesh list shows each mesh's set). Each set
-group holds three map groups, **Color**, **Roughness** and **Emission**,
-each starting with one layer (white, 50% gray, empty). The first time, the
-layers already in the document move into the first set's Color group. Add
-any layers, masks or blending modes inside a map group as usual.
+
+- **With meshes selected** (Ctrl/Shift+click in the mesh list, or
+  Ctrl+Shift+click in the viewport to add meshes): each selected mesh is
+  separated into a layer group of its own. It starts as a copy of the group it
+  was in (or of the layers painted so far), so it keeps its look. Meshes that
+  have no group yet stay together in one **Shared** group. Do it again later
+  to separate more meshes.
+- **With nothing selected**: one group per material; a mesh without a named
+  material gets its own group.
+
+The mesh list shows each mesh's set. Each set group holds five map groups
+(a PBR metallic/roughness set): **Color**, **Roughness** (gray, white =
+rough), **Metallic** (black = not metal, white = metal), **Height** (50% gray
+= flat, lighter raises, darker carves in) and **Emission**. The first time,
+the layers already in the document move into the Color group. Add any
+layers, masks or blending modes inside a map group as usual.
 
 - Selecting a mesh (Ctrl+click or the mesh list) makes its set active: the
   2D canvas then shows that set's layers with its UV layout, and the top layer
@@ -57,10 +66,12 @@ any layers, masks or blending modes inside a map group as usual.
 - Other sets, and the other maps of the active set, are hidden **on the 2D
   canvas only** (their group opacity is set to 0%; it comes back when they are
   active again). The 3D view always shows every set with all its maps.
-- The **map** drop-down (Color / Roughness / Emission) picks the map to paint.
+- The **map** drop-down (Color / Roughness / Metallic / Height / Emission)
+  picks the map to paint.
 - Strokes only land on meshes of the active set (or the selected mesh).
-- Roughness is read from the map's gray value (white = rough, black = glossy);
-  emission adds its color on top of the lighting.
+- The 3D view shades with PBR (GGX metallic/roughness, like Blender,
+  Unity, Unreal and glTF). Height shows as bumps; the display menu has a
+  **Height bumps** slider. Emission adds its color on top of the lighting.
 
 ### Symmetry
 
@@ -80,7 +91,9 @@ orthographic camera (also numpad 5).
 
 **Export texture** (the export button): saves the merged image as PNG, TGA
 or JPEG with seam padding. With texture groups, it writes one file per set
-and map instead, named `<name>_<set>_<map>.png` (emission over black). Colors at the edges of the UV islands are extended
+and map instead, named `<name>_<set>_<map>.png` (emission over black), plus
+a `<name>_<set>_Normal.png` normal map made from the height map (OpenGL
+convention, green up; flip green for DirectX engines such as Unreal). Colors at the edges of the UV islands are extended
 outward by the number of pixels you choose (16 by default), so filtering and
 mipmaps in game engines or Blender don't pull in background color and show
 lines along the seams. Only meshes that are shown count. The document itself
